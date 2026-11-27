@@ -27,8 +27,10 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Reasoning context that manages all state and content accumulation for a single reasoning round.
@@ -60,6 +62,7 @@ public class ReasoningContext {
     private int reasoningTokens = 0;
     private int toolUsePromptTokens = 0;
     private double time = 0;
+    private final Set<String> reportedFields = new HashSet<>();
 
     // Provider-specific response metadata to propagate to the final message
     private final Map<String, Object> responseMetadata = new HashMap<>();
@@ -95,6 +98,11 @@ public class ReasoningContext {
             reasoningTokens = usage.getReasoningTokens();
             toolUsePromptTokens = usage.getToolUsePromptTokens();
             time = usage.getTime();
+            if (usage.getReportedFields() == null) {
+                reportedFields.addAll(Set.of("inputTokens", "outputTokens", "time"));
+            } else {
+                reportedFields.addAll(usage.getReportedFields());
+            }
         }
 
         // Propagate provider-specific metadata
@@ -198,6 +206,7 @@ public class ReasoningContext {
                             .reasoningTokens(reasoningTokens)
                             .toolUsePromptTokens(toolUsePromptTokens)
                             .time(time)
+                            .reportedFields(reportedFields)
                             .build();
             metadata.put(MessageMetadataKeys.CHAT_USAGE, chatUsage);
         }
@@ -319,6 +328,7 @@ public class ReasoningContext {
                     .reasoningTokens(reasoningTokens)
                     .toolUsePromptTokens(toolUsePromptTokens)
                     .time(time)
+                    .reportedFields(reportedFields)
                     .build();
         }
         return null;

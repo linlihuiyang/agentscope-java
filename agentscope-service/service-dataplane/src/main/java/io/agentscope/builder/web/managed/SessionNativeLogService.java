@@ -157,17 +157,26 @@ public class SessionNativeLogService {
     }
 
     public SessionExportSink sink(String session) {
-        boolean child =
-                sources.findById(session)
-                        .map(source -> source.parentSessionId != null)
-                        .orElse(false);
+        var source = sources.findById(session).orElse(null);
+        boolean child = source != null && source.parentSessionId != null;
+        var attribution = new LinkedHashMap<String, Object>();
+        attribution.put("session_id", session);
+        attribution.put("execution_node_id", session);
+        if (source != null) {
+            attribution.put("agent_definition_ref", source.agentId);
+            if (source.parentSessionId != null) {
+                attribution.put("parent_execution_node_id", source.parentSessionId);
+            } else {
+                attribution.put("root_session_id", session);
+            }
+        }
         return new SessionExportSink() {
             public String name() {
                 return "agentscope-service-public-v1";
             }
 
             public void accept(SessionEvent event) {
-                var projected = CommittedSessionEventProjector.project(event);
+                var projected = CommittedSessionEventProjector.project(event, attribution);
                 if (child
                         && Set.of(
                                         "turn/start",

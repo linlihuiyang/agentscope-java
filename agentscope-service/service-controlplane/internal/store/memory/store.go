@@ -43,6 +43,14 @@ type Store struct {
 	eventSignals         map[uuid.UUID]chan struct{}
 	contexts             []store.ContextSnapshot
 	tokens               []store.TokenUsageMetric
+	usageFacts           map[string]*store.UsageFact
+	usageRevisions       map[int64][]*store.UsageFactRevision
+	priceVersions        []*store.PriceVersion
+	usageCursor          int64
+	usageAsOf            time.Time
+	nextUsageFactID      int64
+	nextUsageRevisionID  int64
+	nextPriceVersionID   int64
 	agents               []store.AgentMetric
 	commands             []store.SessionCommand
 	turns                []store.SessionTurn
@@ -138,6 +146,8 @@ func Open(_ context.Context, cfg store.Config) (store.Store, error) {
 		sessions:              make(map[uuid.UUID]*store.Session),
 		sessKey:               make(map[string]uuid.UUID),
 		eventSignals:          make(map[uuid.UUID]chan struct{}),
+		usageFacts:            make(map[string]*store.UsageFact),
+		usageRevisions:        make(map[int64][]*store.UsageFactRevision),
 		sessionLocks:          newKeyedMutex(),
 		kv:                    make(map[string]*store.KVItem),
 		locks:                 make(map[string]*store.Lock),

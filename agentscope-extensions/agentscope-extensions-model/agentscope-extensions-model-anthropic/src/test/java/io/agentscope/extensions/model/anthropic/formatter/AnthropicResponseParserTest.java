@@ -156,6 +156,9 @@ class AnthropicResponseParserTest extends AnthropicFormatterTestBase {
         assertNotNull(response.getUsage());
         assertEquals(500, response.getUsage().getCachedTokens());
         assertEquals(1700, response.getUsage().getInputTokens());
+        assertTrue(response.getUsage().isFieldReported("cachedTokens"));
+        assertTrue(response.getUsage().isFieldReported("cacheCreationTokens"));
+        assertFalse(response.getUsage().isFieldReported("reasoningTokens"));
     }
 
     @Test

@@ -60,6 +60,10 @@ public final class CommittedSessionEventProjector {
     }
 
     public static Optional<Event> project(SessionEvent event) {
+        return project(event, Map.of());
+    }
+
+    public static Optional<Event> project(SessionEvent event, Map<String, Object> attribution) {
         var data = event.data();
         String type =
                 switch (event.type()) {
@@ -149,6 +153,19 @@ public final class CommittedSessionEventProjector {
             payload.put("model_call_id", data.get("modelCallId"));
             payload.put("model", data.get("model"));
             payload.put("status", data.get("status"));
+            if (data.get("startedAt") != null) payload.put("started_at", data.get("startedAt"));
+            payload.put("ended_at", event.occurredAt());
+            for (String key :
+                    List.of(
+                            "session_id",
+                            "root_session_id",
+                            "execution_node_id",
+                            "parent_execution_node_id",
+                            "agent_definition_ref",
+                            "agent_definition_version",
+                            "model_config_ref")) {
+                if (attribution.get(key) != null) payload.put(key, attribution.get(key));
+            }
             if ("REASONING".equals(data.get("purpose")))
                 payload.put("item_id", "item_model_" + data.get("modelCallId"));
             if (data.get("usage") != null) payload.put("usage", data.get("usage"));

@@ -152,7 +152,7 @@ func namespaceAction(c *gin.Context) string {
 			return "configure"
 		}
 		return "resource.write"
-	case "overview", "metrics", "agent-instances", "runtime-profiles", "runtime-pools", "runtime-hosts", "runtime-host-enrollments", "runtime-host-enrollment-tokens", "runtime-bindings", "dead-letters", "dataplanes", "commands", "sandboxes", "audit", "usage", "budgets":
+	case "overview", "metrics", "agent-instances", "runtime-profiles", "runtime-pools", "runtime-hosts", "runtime-host-enrollments", "runtime-host-enrollment-tokens", "runtime-bindings", "dead-letters", "dataplanes", "commands", "sandboxes", "audit", "usage", "budgets", "model-prices":
 		return "operate"
 	default:
 		return ""

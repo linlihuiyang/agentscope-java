@@ -34,6 +34,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -599,6 +600,13 @@ public class Msg implements State {
                             .reasoningTokens(toInt(map.get("reasoningTokens")))
                             .toolUsePromptTokens(toInt(map.get("toolUsePromptTokens")))
                             .time(toDouble(map.get("time")))
+                            .reportedFields(
+                                    map.get("reportedFields") == null
+                                            ? null
+                                            : JsonUtils.getJsonCodec()
+                                                    .convertValue(
+                                                            map.get("reportedFields"),
+                                                            new TypeReference<Set<String>>() {}))
                             .build();
             metadata.put(MessageMetadataKeys.CHAT_USAGE, chatUsage);
             return chatUsage;

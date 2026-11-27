@@ -31,6 +31,7 @@ type Store interface {
 	Events() EventRepository
 	ContextSnapshots() ContextSnapshotRepository
 	Metrics() MetricsRepository
+	Usage() UsageRepository
 	TranscriptIndex() TranscriptIndexRepository
 	Commands() SessionCommandRepository
 	AgentCatalog() AgentCatalogRepository
@@ -108,6 +109,8 @@ type TurnRepository interface {
 type EventRepository interface {
 	Append(ctx context.Context, event *SessionEvent) error
 	List(ctx context.Context, sessionFK uuid.UUID, opts ...EventOption) ([]*SessionEvent, error)
+	ListAfterID(ctx context.Context, afterID int64, limit int) ([]*SessionEvent, error)
+	LatestEventID(ctx context.Context) (int64, error)
 	// WaitForNew blocks until an event with seq greater than afterSeq is
 	// available for the session or ctx is cancelled. Implementations should use
 	// a notification primitive rather than polling durable storage.

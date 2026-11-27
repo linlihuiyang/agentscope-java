@@ -1,0 +1,81 @@
+/*
+ * Copyright 2024-2026 the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.agentscope.builder.web.managed;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.agentscope.core.model.ChatUsage;
+import io.agentscope.core.session.SessionEvent;
+import io.agentscope.core.util.JsonUtils;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
+import org.junit.jupiter.api.Test;
+
+class CommittedSessionEventProjectorTest {
+
+    @Test
+    void usageEventIncludesAttributionAndTimesWithoutMessageContent() {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("modelCallId", "call-1");
+        data.put("model", "qwen-max");
+        data.put("status", "completed");
+        data.put("startedAt", 1_000L);
+        data.put(
+                "usage",
+                ChatUsage.builder()
+                        .inputTokens(100)
+                        .outputTokens(50)
+                        .reportedFields(Set.of("inputTokens", "outputTokens", "cachedTokens"))
+                        .build());
+        data.put("messages", java.util.List.of(Map.of("content", "private prompt")));
+        SessionEvent event =
+                new SessionEvent(
+                        1,
+                        "event-1",
+                        1,
+                        2_000L,
+                        "model/end",
+                        "run-1",
+                        "turn-1",
+                        false,
+                        JsonUtils.getJsonCodec().toJson(data));
+        Map<String, Object> attribution =
+                Map.of(
+                        "session_id", "session-1",
+                        "root_session_id", "root-1",
+                        "execution_node_id", "session-1",
+                        "parent_execution_node_id", "root-1",
+                        "agent_definition_ref", "agent-1",
+                        "model_config_ref", "default/model-1");
+
+        var projected = CommittedSessionEventProjector.project(event, attribution).orElseThrow();
+
+        assertEquals("usage.recorded", projected.type());
+        assertEquals("call-1", projected.payload().get("model_call_id"));
+        assertEquals(1_000L, ((Number) projected.payload().get("started_at")).longValue());
+        assertEquals(2_000L, ((Number) projected.payload().get("ended_at")).longValue());
+        assertEquals("session-1", projected.payload().get("execution_node_id"));
+        assertEquals("root-1", projected.payload().get("parent_execution_node_id"));
+        assertEquals("agent-1", projected.payload().get("agent_definition_ref"));
+        assertEquals("default/model-1", projected.payload().get("model_config_ref"));
+        assertFalse(projected.payload().containsKey("messages"));
+        assertFalse(projected.payload().containsKey("prompt"));
+        assertTrue(projected.payload().containsKey("usage"));
+    }
+}

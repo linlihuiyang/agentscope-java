@@ -84,6 +84,18 @@ pg_restore --no-owner --no-acl --dbname="$RESTORE_DATABASE_URL" backup/database.
 
 记录升级前后版本、备份批次、用例输入、执行 ID 和差异。只在需要对应集成时验证其凭据可用性；知识读取案例本身没有外部凭据，不能证明 Vault 解密路径也已验证。
 
+## 观测 Token 用量与估算成本
+
+打开 **Usage & cost**，按时间范围和顶层 Agent 查看输入、输出、总 Token、模型调用数、已知估算 Token 成本与成本覆盖率。顶层 Agent 的总量包含全部后代，但每次模型调用只计算一次。进入 Agent 后可以继续检查执行节点和单条用量事实。这里的金额是根据上报用量与配置价格得到的运营估算，不是厂商账单；不包含非 Token 费用、税费、折扣或汇率换算。
+
+管理员在 **Model prices** 中配置每百万 Token 的费率。模型配置精确价格优先于 Provider + Model 回退价格；同一匹配级别中，Tenant 覆盖价优先于平台默认价。未单独配置缓存读取或缓存写入费率时，使用普通输入费率。零表示有效的免费价格。每次保存都会新增不可变版本，系统按模型调用开始时间选择版本，因此后续调价不会改写历史金额。
+
+已知成本只包含 `priced` 事实，必须与成本覆盖率一起解读：80% 表示 10 次已结束调用中有 8 次完成计价，并不意味着页面金额就是完整总成本。`partial`、`unpriced`、`usage_unavailable` 和 `usage_invalid` 用于说明其他事实未进入已知成本的原因。厂商明确上报的零与未上报字段含义不同。USD 与 CNY 金额分别展示，不直接相加。
+
+用量投影异步执行，`as_of` 表示当前数据水位。Projector 停止不会阻断普通 Agent 执行；修复 Control Plane 或数据库问题后，它会从持久游标继续处理，并在匹配价格版本可用后为原有未计价事实补价。本版本中 Session Budget 准入仍是独立链路：Console 中修改价格不会悄悄改变已有预算配置或执行策略。
+
+对应接口包括 `GET /api/v1/usage/summary`、`GET /api/v1/usage/timeseries`、`GET /api/v1/usage/agents`、`GET /api/v1/usage/agents/{agentId}/tree` 和 `GET /api/v1/usage/facts`。管理员可以使用 `GET`、`POST /api/v1/model-prices`。访问仍受现有 Tenant、Namespace 和资源权限约束。
+
 <span id="troubleshooting"></span>
 
 ## 获取组件日志

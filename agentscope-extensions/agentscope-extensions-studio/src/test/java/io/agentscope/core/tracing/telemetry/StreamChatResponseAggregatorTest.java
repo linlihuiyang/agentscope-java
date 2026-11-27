@@ -21,6 +21,7 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
 import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -70,13 +71,20 @@ class StreamChatResponseAggregatorTest {
         agg.append(
                 ChatResponse.builder()
                         .id("openai-id")
-                        .usage(ChatUsage.builder().inputTokens(200).outputTokens(150).build())
+                        .usage(
+                                ChatUsage.builder()
+                                        .inputTokens(200)
+                                        .outputTokens(150)
+                                        .reportedFields(Set.of("inputTokens", "outputTokens"))
+                                        .build())
                         .finishReason("stop")
                         .build());
 
         ChatResponse response = agg.getResponse();
         assertEquals(200, response.getUsage().getInputTokens());
         assertEquals(150, response.getUsage().getOutputTokens());
+        assertEquals(
+                Set.of("inputTokens", "outputTokens"), response.getUsage().getReportedFields());
     }
 
     @Test

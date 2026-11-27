@@ -26,7 +26,9 @@ import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * An aggregator for streaming {@link ChatResponse}.
@@ -48,6 +50,7 @@ final class StreamChatResponseAggregator {
     private int reasoningTokens;
     private int toolUsePromptTokens;
     private double time;
+    private final Set<String> reportedFields = new HashSet<>();
 
     private String finishReason;
 
@@ -83,6 +86,11 @@ final class StreamChatResponseAggregator {
             reasoningTokens = Math.max(reasoningTokens, usage.getReasoningTokens());
             toolUsePromptTokens = Math.max(toolUsePromptTokens, usage.getToolUsePromptTokens());
             time = usage.getTime();
+            if (usage.getReportedFields() == null) {
+                reportedFields.addAll(Set.of("inputTokens", "outputTokens", "time"));
+            } else {
+                reportedFields.addAll(usage.getReportedFields());
+            }
         }
 
         if (chunk.getFinishReason() != null) {
@@ -109,6 +117,7 @@ final class StreamChatResponseAggregator {
                                 .reasoningTokens(reasoningTokens)
                                 .toolUsePromptTokens(toolUsePromptTokens)
                                 .time(time)
+                                .reportedFields(reportedFields)
                                 .build())
                 .finishReason(finishReason)
                 .build();

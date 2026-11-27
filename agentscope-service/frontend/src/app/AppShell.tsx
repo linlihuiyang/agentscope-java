@@ -77,6 +77,13 @@ const navigation: NavGroup[] = [
     ],
   },
   {
+    label: 'Observe',
+    items: [
+      { to: '/work/usage', label: 'Usage & cost', icon: CircleGauge, operator: true },
+      { to: '/work/model-prices', label: 'Model prices', icon: Settings2, admin: true },
+    ],
+  },
+  {
     label: 'Design',
     items: [
       { to: '/agent-center/agents', label: 'Agents', icon: Bot, agentCenter: true },
@@ -102,6 +109,8 @@ const routeLabels: Array<[string, string]> = [
   ['/work/issues', 'Issues'],
   ['/work/inbox', 'Inbox'],
   ['/work/automations', 'Automations'],
+  ['/work/usage', 'Usage & cost'],
+  ['/work/model-prices', 'Model prices'],
   ['/work/activity', 'Activity'],
   ['/work/executions', 'Executions'],
   ['/work/sessions', 'Sessions'],

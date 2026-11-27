@@ -84,6 +84,18 @@ Before upgrading, retain the fixed request, source versions, and acceptance resu
 
 Record versions, backup batch, inputs, execution IDs, and differences. Validate credentials through the integrations that use them; the knowledge-only case has no external credential and cannot establish that Vault decryption works.
 
+## Observe token usage and estimated cost
+
+Open **Usage & cost** to inspect input, output, total tokens, model calls, known estimated token cost and cost coverage by time range and top-level Agent. An Agent total includes its descendants once per model call. Select an Agent to inspect execution nodes and individual usage facts. The value is an operational estimate from reported usage and configured prices, not a provider invoice; it excludes non-token charges, tax, discounts and currency conversion.
+
+Administrators configure prices under **Model prices**. Rates are per million tokens. An exact model-configuration price takes precedence over a Provider + Model fallback price, and a Tenant override takes precedence over the platform default at the same match level. Cached input and cache-creation rates fall back to the ordinary input rate when omitted. Zero is a valid free price. Every save creates an immutable version selected by the model call's start time, so later edits do not rewrite historical charges.
+
+Known cost includes only `priced` facts. Read cost coverage together with the amount: 80% means eight of ten finished model calls are priced, not that the displayed amount is the complete total. `partial`, `unpriced`, `usage_unavailable`, and `usage_invalid` identify why other facts are excluded. A numeric zero explicitly reported by a provider differs from a field that was not reported. USD and CNY amounts remain separate rather than being summed.
+
+Usage projection is asynchronous. The `as_of` value shows its data watermark; a stopped projector does not block ordinary Agent execution. After resolving the Control Plane or database problem, the projector resumes from its durable cursor and can price previously unpriced facts when a matching version becomes available. Session Budget admission remains a separate path in this release: Console price changes do not silently change existing budget configuration or enforcement.
+
+The corresponding endpoints are `GET /api/v1/usage/summary`, `GET /api/v1/usage/timeseries`, `GET /api/v1/usage/agents`, `GET /api/v1/usage/agents/{agentId}/tree`, and `GET /api/v1/usage/facts`. Administrators can use `GET` and `POST /api/v1/model-prices`. Access follows the existing Tenant, Namespace and resource permissions.
+
 <span id="troubleshooting"></span>
 
 ## Collect component logs

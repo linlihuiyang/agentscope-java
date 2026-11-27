@@ -258,6 +258,9 @@ class GeminiResponseParserTest {
         // Output tokens include candidate and model-generated thinking tokens.
         assertEquals(70, usage.getOutputTokens());
         assertEquals(10, usage.getReasoningTokens());
+        assertTrue(usage.isFieldReported("reasoningTokens"));
+        assertFalse(usage.isFieldReported("cachedTokens"));
+        assertFalse(usage.isFieldReported("toolUsePromptTokens"));
 
         // Time should be > 0
         assertTrue(usage.getTime() >= 0);

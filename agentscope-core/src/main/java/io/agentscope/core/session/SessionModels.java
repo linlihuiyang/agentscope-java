@@ -65,6 +65,7 @@ public final class SessionModels {
                     () -> {
                         var recorder = SessionRecorder.from(context);
                         String callId = UUID.randomUUID().toString();
+                        long startedAt = System.currentTimeMillis();
                         var last = new AtomicReference<ChatResponse>();
                         return Flux.usingWhen(
                                 Mono.fromRunnable(
@@ -99,12 +100,18 @@ public final class SessionModels {
                                                                             "chunk",
                                                                             chunk));
                                                         }),
-                                id -> end(recorder, id, "completed", last.get(), null),
+                                id -> end(recorder, id, "completed", last.get(), null, startedAt),
                                 (id, error) ->
                                         SessionLogException.causedBy(error)
                                                 ? Mono.empty()
-                                                : end(recorder, id, "failed", last.get(), error),
-                                id -> end(recorder, id, "cancelled", last.get(), null));
+                                                : end(
+                                                        recorder,
+                                                        id,
+                                                        "failed",
+                                                        last.get(),
+                                                        error,
+                                                        startedAt),
+                                id -> end(recorder, id, "cancelled", last.get(), null, startedAt));
                     });
         }
 
@@ -113,9 +120,11 @@ public final class SessionModels {
                 String id,
                 String status,
                 ChatResponse last,
-                Throwable error) {
+                Throwable error,
+                long startedAt) {
             var payload = new LinkedHashMap<String, Object>();
             payload.put("modelCallId", id);
+            payload.put("startedAt", startedAt);
             payload.put("status", status);
             payload.put("model", delegate.getModelName());
             payload.put("purpose", purpose);

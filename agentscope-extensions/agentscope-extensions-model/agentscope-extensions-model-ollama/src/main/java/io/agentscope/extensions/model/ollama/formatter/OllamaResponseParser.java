@@ -29,8 +29,10 @@ import io.agentscope.extensions.model.ollama.dto.OllamaResponse;
 import io.agentscope.extensions.model.ollama.dto.OllamaToolCall;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -101,6 +103,11 @@ public class OllamaResponseParser {
                         : 0;
         // Ollama durations are in nanoseconds, convert to seconds
         double time = response.getTotalDuration() != null ? response.getTotalDuration() / 1e9 : 0.0;
+        Set<String> reportedFields = new HashSet<>();
+        if (response.getPromptEvalCount() != null) reportedFields.add("inputTokens");
+        if (response.getEvalCount() != null) reportedFields.add("outputTokens");
+        if (response.getPromptEvalCachedCount() != null) reportedFields.add("cachedTokens");
+        if (response.getTotalDuration() != null) reportedFields.add("time");
 
         ChatUsage usage =
                 ChatUsage.builder()
@@ -108,6 +115,7 @@ public class OllamaResponseParser {
                         .outputTokens(outputTokens)
                         .cachedTokens(cachedTokens)
                         .time(time)
+                        .reportedFields(reportedFields)
                         .build();
 
         // 5. Map Metadata

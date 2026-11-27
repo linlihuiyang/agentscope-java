@@ -44,9 +44,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -146,6 +148,20 @@ public class GeminiResponseParser {
                 int thinkingTokens = metadata.thoughtsTokenCount().orElse(0);
                 int toolUsePromptTokens = metadata.toolUsePromptTokenCount().orElse(0);
                 int outputTokens = metadata.candidatesTokenCount().orElse(0) + thinkingTokens;
+                Set<String> reportedFields = new HashSet<>();
+                if (metadata.promptTokenCount().isPresent()
+                        || metadata.toolUsePromptTokenCount().isPresent())
+                    reportedFields.add("inputTokens");
+                if (metadata.candidatesTokenCount().isPresent()
+                        || metadata.thoughtsTokenCount().isPresent())
+                    reportedFields.add("outputTokens");
+                if (metadata.cachedContentTokenCount().isPresent())
+                    reportedFields.add("cachedTokens");
+                if (metadata.toolUsePromptTokenCount().isPresent())
+                    reportedFields.add("toolUsePromptTokens");
+                if (metadata.thoughtsTokenCount().isPresent())
+                    reportedFields.add("reasoningTokens");
+                reportedFields.add("time");
 
                 usage =
                         ChatUsage.builder()
@@ -157,6 +173,7 @@ public class GeminiResponseParser {
                                 .time(
                                         Duration.between(startTime, Instant.now()).toMillis()
                                                 / 1000.0)
+                                .reportedFields(reportedFields)
                                 .build();
             }
 

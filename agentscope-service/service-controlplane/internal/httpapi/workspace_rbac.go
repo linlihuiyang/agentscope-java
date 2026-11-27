@@ -53,7 +53,7 @@ func requestWorkspace(path string) string {
 	switch resource {
 	case "overview", "metrics", "agent-instances", "runtime-profiles", "runtime-pools", "runtime-hosts", "runtime-host-enrollments",
 		"runtime-host-enrollment-tokens", "sessions", "orchestration-runs", "agent-tasks", "execution-attempts", "agent-runtime-policies",
-		"runtime-bindings", "dataplanes", "audit", "dead-letters", "usage", "budgets":
+		"runtime-bindings", "dataplanes", "audit", "dead-letters", "usage", "budgets", "model-prices":
 		return workspaceOperations
 	default:
 		return ""

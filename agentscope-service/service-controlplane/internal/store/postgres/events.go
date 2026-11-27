@@ -173,6 +173,21 @@ func (r *eventRepo) List(ctx context.Context, sessionFK uuid.UUID, opts ...store
 	return r.scanEvents(ctx, q, args)
 }
 
+func (r *eventRepo) LatestEventID(ctx context.Context) (int64, error) {
+	var id int64
+	err := r.pool.QueryRow(ctx, `SELECT COALESCE(MAX(id), 0) FROM session_events`).Scan(&id)
+	return id, err
+}
+
+func (r *eventRepo) ListAfterID(ctx context.Context, afterID int64, limit int) ([]*store.SessionEvent, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	return r.scanEvents(ctx, `SELECT id, session_fk, seq, event_type, role, content, tool_name, tool_input,
+		tool_output, tokens_in, tokens_out, duration_ms, framework_meta, occurred_at
+		FROM session_events WHERE id>$1 ORDER BY id LIMIT $2`, []any{afterID, limit})
+}
+
 func (r *eventRepo) scanEvents(ctx context.Context, q string, args []any) ([]*store.SessionEvent, error) {
 	rows, err := r.pool.Query(ctx, q, args...)
 	if err != nil {

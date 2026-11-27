@@ -31,6 +31,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 final class ResponsesHelper {
 
@@ -175,6 +176,14 @@ final class ResponsesHelper {
                 .cacheCreationTokens((int) cacheCreationTokens)
                 .reasoningTokens((int) reasoningTokens)
                 .time(time)
+                .reportedFields(
+                        Set.of(
+                                "inputTokens",
+                                "outputTokens",
+                                "cachedTokens",
+                                "cacheCreationTokens",
+                                "reasoningTokens",
+                                "time"))
                 .build();
     }
 }

@@ -17,6 +17,7 @@ package io.agentscope.core.model;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import java.util.Set;
 
 /**
  * Represents token usage information for chat completion responses.
@@ -34,6 +35,7 @@ public class ChatUsage {
     private final int reasoningTokens;
     private final int toolUsePromptTokens;
     private final double time;
+    private final Set<String> reportedFields;
 
     /**
      * Creates a new ChatUsage instance without token breakdowns.
@@ -67,24 +69,53 @@ public class ChatUsage {
     }
 
     /**
-     * Creates a new ChatUsage instance with all token breakdowns.
-     *
-     * <p>This constructor is also used by Jackson to deserialize a {@code ChatUsage} object. When
-     * a breakdown property is omitted from JSON, its primitive value defaults to {@code 0}.
+     * Creates a new ChatUsage instance with all token breakdowns and no explicit reporting metadata.
      *
      * @param inputTokens the number of tokens used for the input/prompt
      * @param outputTokens the number of tokens used for the output/generated response
-     * @param cachedTokens the number of input tokens served from the prompt cache (a subset of
-     *     {@code inputTokens}); {@code 0} when the provider does not report cache information
+     * @param cachedTokens the number of input tokens served from the prompt cache
      * @param cacheCreationTokens the number of input tokens used to create a prompt cache entry
-     *     (a subset of {@code inputTokens}); {@code 0} when the provider does not report this
-     *     information
-     * @param reasoningTokens the number of output tokens used for model reasoning (a subset of
-     *     {@code outputTokens}); {@code 0} when the provider does not report this information
+     * @param reasoningTokens the number of output tokens used for model reasoning
      * @param toolUsePromptTokens the number of input tokens representing tool results returned to
-     *     the model (a subset of {@code inputTokens}); {@code 0} when the provider does not report
-     *     this information
+     *     the model
      * @param time the execution time in seconds
+     */
+    public ChatUsage(
+            int inputTokens,
+            int outputTokens,
+            int cachedTokens,
+            int cacheCreationTokens,
+            int reasoningTokens,
+            int toolUsePromptTokens,
+            double time) {
+        this(
+                inputTokens,
+                outputTokens,
+                cachedTokens,
+                cacheCreationTokens,
+                reasoningTokens,
+                toolUsePromptTokens,
+                time,
+                null);
+    }
+
+    /**
+     * Creates a new ChatUsage instance with all token breakdowns.
+     *
+     * <p>When a breakdown property is omitted from JSON, its primitive value defaults to {@code 0}.
+     * A {@code null} reporting set retains legacy semantics: only input, output, and time are
+     * assumed to have been reported.
+     *
+     * @param inputTokens the number of tokens used for the input/prompt
+     * @param outputTokens the number of tokens used for the output/generated response
+     * @param cachedTokens the number of input tokens served from the prompt cache
+     * @param cacheCreationTokens the number of input tokens used to create a prompt cache entry
+     * @param reasoningTokens the number of output tokens used for model reasoning
+     * @param toolUsePromptTokens the number of input tokens representing tool results returned to
+     *     the model
+     * @param time the execution time in seconds
+     * @param reportedFields fields actually present in the provider response, or {@code null} for
+     *     legacy usage
      */
     @JsonCreator
     public ChatUsage(
@@ -94,7 +125,8 @@ public class ChatUsage {
             @JsonProperty("cacheCreationTokens") int cacheCreationTokens,
             @JsonProperty("reasoningTokens") int reasoningTokens,
             @JsonProperty("toolUsePromptTokens") int toolUsePromptTokens,
-            @JsonProperty("time") double time) {
+            @JsonProperty("time") double time,
+            @JsonProperty("reportedFields") Set<String> reportedFields) {
         this.inputTokens = inputTokens;
         this.outputTokens = outputTokens;
         this.cachedTokens = cachedTokens;
@@ -102,6 +134,7 @@ public class ChatUsage {
         this.reasoningTokens = reasoningTokens;
         this.toolUsePromptTokens = toolUsePromptTokens;
         this.time = time;
+        this.reportedFields = reportedFields == null ? null : Set.copyOf(reportedFields);
     }
 
     /**
@@ -191,6 +224,28 @@ public class ChatUsage {
     }
 
     /**
+     * Gets the fields explicitly reported by the provider, or {@code null} for legacy usage.
+     *
+     * @return immutable field names, or {@code null} when reporting metadata is unavailable
+     */
+    public Set<String> getReportedFields() {
+        return reportedFields;
+    }
+
+    /**
+     * Returns whether a field was reported. Legacy usage assumes only input, output, and time.
+     *
+     * @param field the ChatUsage JSON field name
+     * @return true when the field was explicitly reported or is a legacy base field
+     */
+    public boolean isFieldReported(String field) {
+        if (reportedFields != null) {
+            return reportedFields.contains(field);
+        }
+        return Set.of("inputTokens", "outputTokens", "time").contains(field);
+    }
+
+    /**
      * Creates a new builder for ChatUsage.
      *
      * @return a new Builder instance
@@ -210,6 +265,7 @@ public class ChatUsage {
         private int reasoningTokens;
         private int toolUsePromptTokens;
         private double time;
+        private Set<String> reportedFields;
 
         /**
          * Sets the number of input tokens.
@@ -293,6 +349,17 @@ public class ChatUsage {
         }
 
         /**
+         * Sets the fields actually present in the provider response.
+         *
+         * @param reportedFields field names, or {@code null} for legacy usage
+         * @return this Builder instance
+         */
+        public Builder reportedFields(Set<String> reportedFields) {
+            this.reportedFields = reportedFields;
+            return this;
+        }
+
+        /**
          * Builds a new ChatUsage instance with the set values.
          *
          * @return a new ChatUsage instance
@@ -305,7 +372,8 @@ public class ChatUsage {
                     cacheCreationTokens,
                     reasoningTokens,
                     toolUsePromptTokens,
-                    time);
+                    time,
+                    reportedFields);
         }
     }
 }

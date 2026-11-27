@@ -36,8 +36,10 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -140,6 +142,24 @@ public class OpenAIResponseParser {
             return null;
         }
 
+        Set<String> reportedFields = new HashSet<>();
+        if (usage.getPromptTokens() != null) reportedFields.add("inputTokens");
+        if (usage.getCompletionTokens() != null) reportedFields.add("outputTokens");
+        if (usage.getPromptCacheHitTokens() != null
+                || usage.getPromptTokensDetails() != null
+                        && usage.getPromptTokensDetails().getCachedTokens() != null) {
+            reportedFields.add("cachedTokens");
+        }
+        if (usage.getPromptTokensDetails() != null
+                && usage.getPromptTokensDetails().getCacheWriteTokens() != null) {
+            reportedFields.add("cacheCreationTokens");
+        }
+        if (usage.getCompletionTokensDetails() != null
+                && usage.getCompletionTokensDetails().getReasoningTokens() != null) {
+            reportedFields.add("reasoningTokens");
+        }
+        reportedFields.add("time");
+
         return ChatUsage.builder()
                 .inputTokens((int) getSafePromptTokens(usage))
                 .outputTokens((int) getSafeCompletionTokens(usage))
@@ -147,6 +167,7 @@ public class OpenAIResponseParser {
                 .cacheCreationTokens((int) getSafeCacheCreationTokens(usage))
                 .reasoningTokens((int) getSafeReasoningTokens(usage))
                 .time(Duration.between(startTime, Instant.now()).toMillis() / 1000.0)
+                .reportedFields(reportedFields)
                 .build();
     }
 
