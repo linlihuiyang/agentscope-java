@@ -47,6 +47,7 @@ type Store struct {
 	usageRevisions       map[int64][]*store.UsageFactRevision
 	priceVersions        []*store.PriceVersion
 	usageCursor          int64
+	usageInit            bool
 	usageAsOf            time.Time
 	nextUsageFactID      int64
 	nextUsageRevisionID  int64

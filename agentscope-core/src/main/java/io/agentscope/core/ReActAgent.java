@@ -4929,6 +4929,16 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
 
             @Override
+            public String getProvider() {
+                return activeModel.get().getProvider();
+            }
+
+            @Override
+            public String getModelConfigRef() {
+                return activeModel.get().getModelConfigRef();
+            }
+
+            @Override
             public boolean supportsNativeStructuredOutput() {
                 return activeModel.get().supportsNativeStructuredOutput();
             }

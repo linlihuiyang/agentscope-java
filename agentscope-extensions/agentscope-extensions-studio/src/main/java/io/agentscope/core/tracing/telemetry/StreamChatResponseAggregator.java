@@ -86,11 +86,7 @@ final class StreamChatResponseAggregator {
             reasoningTokens = Math.max(reasoningTokens, usage.getReasoningTokens());
             toolUsePromptTokens = Math.max(toolUsePromptTokens, usage.getToolUsePromptTokens());
             time = usage.getTime();
-            if (usage.getReportedFields() == null) {
-                reportedFields.addAll(Set.of("inputTokens", "outputTokens", "time"));
-            } else {
-                reportedFields.addAll(usage.getReportedFields());
-            }
+            usage.mergeReportedFieldsInto(reportedFields);
         }
 
         if (chunk.getFinishReason() != null) {

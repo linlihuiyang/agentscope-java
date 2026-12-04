@@ -64,6 +64,9 @@ func Calculate(fact store.UsageFact, price store.PriceVersion) (CostResult, erro
 		}
 	}
 
+	if fact.InvalidReason != "" {
+		return CostResult{Status: PricingUsageInvalid, InvalidReason: fact.InvalidReason}, ErrInvalidUsage
+	}
 	if reason := validateTokenValues(fact); reason != "" {
 		return CostResult{Status: PricingUsageInvalid, InvalidReason: reason}, ErrInvalidUsage
 	}
@@ -87,10 +90,6 @@ func Calculate(fact store.UsageFact, price store.PriceVersion) (CostResult, erro
 			fact.CacheCreationTokens = value
 		}
 	}
-	if *fact.CachedTokens+*fact.CacheCreationTokens > *fact.InputTokens {
-		return CostResult{Status: PricingUsageInvalid, InvalidReason: "cached token subsets exceed input tokens"}, ErrInvalidUsage
-	}
-
 	uncached := *fact.InputTokens - *fact.CachedTokens - *fact.CacheCreationTokens
 	total := new(big.Rat)
 	for _, part := range []struct {
@@ -109,14 +108,29 @@ func Calculate(fact store.UsageFact, price store.PriceVersion) (CostResult, erro
 }
 
 func validateTokenValues(fact store.UsageFact) string {
-	for name, value := range map[string]*int64{
-		"inputTokens": fact.InputTokens, "outputTokens": fact.OutputTokens,
-		"cachedTokens": fact.CachedTokens, "cacheCreationTokens": fact.CacheCreationTokens,
-		"reasoningTokens": fact.ReasoningTokens, "toolUsePromptTokens": fact.ToolUsePromptTokens,
+	for _, field := range []struct {
+		name  string
+		value *int64
+	}{
+		{"inputTokens", fact.InputTokens},
+		{"outputTokens", fact.OutputTokens},
+		{"cachedTokens", fact.CachedTokens},
+		{"cacheCreationTokens", fact.CacheCreationTokens},
+		{"reasoningTokens", fact.ReasoningTokens},
+		{"toolUsePromptTokens", fact.ToolUsePromptTokens},
 	} {
-		if value != nil && *value < 0 {
-			return name + " is negative"
+		if field.value != nil && *field.value < 0 {
+			return field.name + " is negative"
 		}
+	}
+	if fact.CachedTokens != nil && fact.InputTokens != nil && *fact.CachedTokens > *fact.InputTokens {
+		return "cached tokens exceed input tokens"
+	}
+	if fact.CacheCreationTokens != nil && fact.InputTokens != nil && *fact.CacheCreationTokens > *fact.InputTokens {
+		return "cache creation tokens exceed input tokens"
+	}
+	if fact.CachedTokens != nil && fact.CacheCreationTokens != nil && fact.InputTokens != nil && *fact.CachedTokens > *fact.InputTokens-*fact.CacheCreationTokens {
+		return "cached token subsets exceed input tokens"
 	}
 	if fact.ReasoningTokens != nil && fact.OutputTokens != nil && *fact.ReasoningTokens > *fact.OutputTokens {
 		return "reasoning tokens exceed output tokens"

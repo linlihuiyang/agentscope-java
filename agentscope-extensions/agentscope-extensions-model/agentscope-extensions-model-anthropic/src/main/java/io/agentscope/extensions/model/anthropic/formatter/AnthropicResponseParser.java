@@ -121,14 +121,15 @@ public class AnthropicResponseParser {
                         .map(details -> details.thinkingTokens())
                         .orElse(0L);
         Set<String> reportedFields = new HashSet<>();
-        reportedFields.add("inputTokens");
-        reportedFields.add("outputTokens");
-        reportedFields.add("time");
-        if (message.usage().cacheReadInputTokens().isPresent()) reportedFields.add("cachedTokens");
+        reportedFields.add(ChatUsage.INPUT_TOKENS);
+        reportedFields.add(ChatUsage.OUTPUT_TOKENS);
+        reportedFields.add(ChatUsage.TIME);
+        if (message.usage().cacheReadInputTokens().isPresent())
+            reportedFields.add(ChatUsage.CACHED_TOKENS);
         if (message.usage().cacheCreationInputTokens().isPresent())
-            reportedFields.add("cacheCreationTokens");
+            reportedFields.add(ChatUsage.CACHE_CREATION_TOKENS);
         if (message.usage().outputTokensDetails().isPresent())
-            reportedFields.add("reasoningTokens");
+            reportedFields.add(ChatUsage.REASONING_TOKENS);
         ChatUsage usage =
                 ChatUsage.builder()
                         .inputTokens((int) (baseInput + cacheRead + cacheCreate))
@@ -211,12 +212,12 @@ public class AnthropicResponseParser {
                     (int) (startUsage.inputTokens() + cacheReadTokens + cacheCreationTokens);
             usageState.cachedTokens = (int) cacheReadTokens;
             usageState.cacheCreationTokens = (int) cacheCreationTokens;
-            usageState.reportedFields.add("inputTokens");
-            usageState.reportedFields.add("time");
+            usageState.reportedFields.add(ChatUsage.INPUT_TOKENS);
+            usageState.reportedFields.add(ChatUsage.TIME);
             if (startUsage.cacheReadInputTokens().isPresent())
-                usageState.reportedFields.add("cachedTokens");
+                usageState.reportedFields.add(ChatUsage.CACHED_TOKENS);
             if (startUsage.cacheCreationInputTokens().isPresent())
-                usageState.reportedFields.add("cacheCreationTokens");
+                usageState.reportedFields.add(ChatUsage.CACHE_CREATION_TOKENS);
         }
 
         // Content block delta - text
@@ -332,13 +333,13 @@ public class AnthropicResponseParser {
                             .outputTokensDetails()
                             .map(details -> details.thinkingTokens())
                             .orElse(0L);
-            usageState.reportedFields.add("outputTokens");
+            usageState.reportedFields.add(ChatUsage.OUTPUT_TOKENS);
             if (deltaUsage.cacheReadInputTokens().isPresent())
-                usageState.reportedFields.add("cachedTokens");
+                usageState.reportedFields.add(ChatUsage.CACHED_TOKENS);
             if (deltaUsage.cacheCreationInputTokens().isPresent())
-                usageState.reportedFields.add("cacheCreationTokens");
+                usageState.reportedFields.add(ChatUsage.CACHE_CREATION_TOKENS);
             if (deltaUsage.outputTokensDetails().isPresent())
-                usageState.reportedFields.add("reasoningTokens");
+                usageState.reportedFields.add(ChatUsage.REASONING_TOKENS);
             usage =
                     ChatUsage.builder()
                             .inputTokens((int) inputTokens)

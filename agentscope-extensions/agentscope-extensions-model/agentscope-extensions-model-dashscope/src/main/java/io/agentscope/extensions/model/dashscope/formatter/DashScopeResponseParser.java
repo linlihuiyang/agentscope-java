@@ -103,16 +103,16 @@ public class DashScopeResponseParser {
                 DashScopeUsage.OutputTokensDetails outputTokensDetails = u.getOutputTokensDetails();
                 DashScopeUsage.PromptTokensDetails promptTokensDetails = u.getPromptTokensDetails();
                 Set<String> reportedFields = new HashSet<>();
-                if (u.getInputTokens() != null) reportedFields.add("inputTokens");
-                if (u.getOutputTokens() != null) reportedFields.add("outputTokens");
+                if (u.getInputTokens() != null) reportedFields.add(ChatUsage.INPUT_TOKENS);
+                if (u.getOutputTokens() != null) reportedFields.add(ChatUsage.OUTPUT_TOKENS);
                 if (promptTokensDetails != null && promptTokensDetails.getCachedTokens() != null)
-                    reportedFields.add("cachedTokens");
+                    reportedFields.add(ChatUsage.CACHED_TOKENS);
                 if (promptTokensDetails != null
                         && promptTokensDetails.getCacheCreationInputTokens() != null)
-                    reportedFields.add("cacheCreationTokens");
+                    reportedFields.add(ChatUsage.CACHE_CREATION_TOKENS);
                 if (outputTokensDetails != null && outputTokensDetails.getReasoningTokens() != null)
-                    reportedFields.add("reasoningTokens");
-                reportedFields.add("time");
+                    reportedFields.add(ChatUsage.REASONING_TOKENS);
+                reportedFields.add(ChatUsage.TIME);
                 usage =
                         ChatUsage.builder()
                                 .inputTokens(u.getInputTokens() != null ? u.getInputTokens() : 0)

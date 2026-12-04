@@ -50,6 +50,111 @@ func RunSuite(t *testing.T, s store.Store) {
 	t.Run("TerminalRunEvents", func(t *testing.T) { testTerminalRunEvents(t, ctx, s) })
 	t.Run("ActiveWorkerFollowUp", func(t *testing.T) { testActiveWorkerFollowUp(t, ctx, s) })
 	t.Run("FailedTaskInputs", func(t *testing.T) { testFailedTaskInputs(t, ctx, s) })
+	t.Run("UsageFactReportedFieldsSnapshot", func(t *testing.T) { testUsageFactReportedFieldsSnapshot(t, ctx, s) })
+	t.Run("UsageFactStableID", func(t *testing.T) { testUsageFactStableID(t, ctx, s) })
+	t.Run("UsageAggregation", func(t *testing.T) { testUsageAggregation(t, ctx, s) })
+	t.Run("UsageAgentDisplayName", func(t *testing.T) { testUsageAgentDisplayName(t, ctx, s) })
+	t.Run("UsageExecutionTreeScope", func(t *testing.T) { testUsageExecutionTreeScope(t, ctx, s) })
+	t.Run("UsageFactCursorPagination", func(t *testing.T) { testUsageFactCursorPagination(t, ctx, s) })
+	t.Run("UsagePricePriorityAndValidation", func(t *testing.T) { testUsagePricePriorityAndValidation(t, ctx, s) })
+	t.Run("PriceVersionByID", func(t *testing.T) { testPriceVersionByID(t, ctx, s) })
+}
+
+func testPriceVersionByID(t *testing.T, ctx context.Context, s store.Store) {
+	price := &store.PriceVersion{
+		Scope: "tenant", Tenant: "price-id-" + uuid.NewString(), Provider: "openai", Model: "gpt",
+		Currency: "USD", InputRate: "1", OutputRate: "2", EffectiveFrom: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+	}
+	repo := s.Usage()
+	if err := repo.AddPriceVersion(ctx, price); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := repo.PriceVersionByID(ctx, price.ID)
+	if err != nil || loaded == nil || loaded.ID != price.ID || loaded.Tenant != price.Tenant || loaded.OutputRate != "2" {
+		t.Fatalf("price version was not loaded by ID: %+v, %v", loaded, err)
+	}
+	if _, err := repo.PriceVersionByID(ctx, price.ID+1000); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing price version returned %v, want ErrNotFound", err)
+	}
+}
+
+func testUsageFactStableID(t *testing.T, ctx context.Context, s store.Store) {
+	tenant := "usage-id-" + uuid.NewString()
+	repo := s.Usage()
+	fact := &store.UsageFact{
+		Tenant: tenant, Source: "external", ExternalFactID: "first", StartedAt: time.Now().UTC(), Revision: 1,
+	}
+	if err := repo.RecordUsageFact(ctx, fact); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := repo.UsageFactByKey(ctx, tenant, fact.Source, fact.ExternalFactID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.ID == 0 || loaded.ID != fact.ID {
+		t.Fatalf("new fact has an invalid read ID: stored=%d loaded=%d", fact.ID, loaded.ID)
+	}
+
+	revised := *loaded
+	revised.Revision++
+	if err := repo.RecordUsageFact(ctx, &revised); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = repo.UsageFactByKey(ctx, tenant, fact.Source, fact.ExternalFactID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.ID != fact.ID || loaded.Revision != 2 {
+		t.Fatalf("revision changed fact identity: %+v", loaded)
+	}
+
+	second := &store.UsageFact{
+		Tenant: tenant, Source: "external", ExternalFactID: "second", StartedAt: time.Now().UTC(), Revision: 1,
+	}
+	if err := repo.RecordUsageFact(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	facts, err := repo.ListUsageFacts(ctx, store.UsageFactFilter{Tenant: tenant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(facts) != 2 {
+		t.Fatalf("unexpected fact count: %+v", facts)
+	}
+	seen := make(map[int64]bool, len(facts))
+	for _, item := range facts {
+		if item.ID == 0 || seen[item.ID] {
+			t.Fatalf("fact list has an invalid or duplicate ID: %+v", facts)
+		}
+		seen[item.ID] = true
+	}
+}
+
+func testUsageFactReportedFieldsSnapshot(t *testing.T, ctx context.Context, s store.Store) {
+	tenant := "usage-fields-" + uuid.NewString()
+	fact := &store.UsageFact{
+		Tenant: tenant, Source: "external", ExternalFactID: "empty", StartedAt: time.Now().UTC(),
+		Revision: 1, ReportedFields: []string{},
+	}
+	repo := s.Usage()
+	if err := repo.RecordUsageFact(ctx, fact); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := repo.UsageFactByKey(ctx, tenant, "external", "empty")
+	if err != nil || loaded.ReportedFields == nil || len(loaded.ReportedFields) != 0 {
+		t.Fatalf("empty reportedFields did not survive the current snapshot: %+v, %v", loaded, err)
+	}
+	revisions, err := repo.ListUsageFactRevisions(ctx, fact.ID)
+	if err != nil || len(revisions) != 1 {
+		t.Fatalf("unexpected revisions: %+v, %v", revisions, err)
+	}
+	var snapshot store.UsageFact
+	if err := json.Unmarshal(revisions[0].Snapshot, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.ReportedFields == nil || len(snapshot.ReportedFields) != 0 {
+		t.Fatalf("empty reportedFields did not survive the revision snapshot: %s", revisions[0].Snapshot)
+	}
 }
 
 func testTerminalRunEvents(t *testing.T, ctx context.Context, s store.Store) {

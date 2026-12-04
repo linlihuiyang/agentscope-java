@@ -39,11 +39,15 @@ func usageTestServer(t *testing.T) *Server {
 	server := NewServer(ServerOptions{Store: st})
 	server.router = gin.New()
 	server.router.ContextWithFallback = true
+	// Usage handler tests exercise parsing, application-service orchestration and
+	// response mapping. They deliberately do not opt into the console
+	// resource-authority middleware (ctxConsoleAuth): Tenant/Namespace
+	// authorization is verified by the namespace_access tests and remains on the
+	// production v1 route group. roleSet still needs the admin group below.
 	server.router.Use(func(c *gin.Context) {
 		c.Set("userId", "admin")
 		c.Set("username", "admin")
 		c.Set("groups", []string{"admin", "operator"})
-		c.Set(ctxConsoleAuth, true)
 		c.Next()
 	})
 	server.registerRoutes()

@@ -143,22 +143,22 @@ public class OpenAIResponseParser {
         }
 
         Set<String> reportedFields = new HashSet<>();
-        if (usage.getPromptTokens() != null) reportedFields.add("inputTokens");
-        if (usage.getCompletionTokens() != null) reportedFields.add("outputTokens");
+        if (usage.getPromptTokens() != null) reportedFields.add(ChatUsage.INPUT_TOKENS);
+        if (usage.getCompletionTokens() != null) reportedFields.add(ChatUsage.OUTPUT_TOKENS);
         if (usage.getPromptCacheHitTokens() != null
                 || usage.getPromptTokensDetails() != null
                         && usage.getPromptTokensDetails().getCachedTokens() != null) {
-            reportedFields.add("cachedTokens");
+            reportedFields.add(ChatUsage.CACHED_TOKENS);
         }
         if (usage.getPromptTokensDetails() != null
                 && usage.getPromptTokensDetails().getCacheWriteTokens() != null) {
-            reportedFields.add("cacheCreationTokens");
+            reportedFields.add(ChatUsage.CACHE_CREATION_TOKENS);
         }
         if (usage.getCompletionTokensDetails() != null
                 && usage.getCompletionTokensDetails().getReasoningTokens() != null) {
-            reportedFields.add("reasoningTokens");
+            reportedFields.add(ChatUsage.REASONING_TOKENS);
         }
-        reportedFields.add("time");
+        reportedFields.add(ChatUsage.TIME);
 
         return ChatUsage.builder()
                 .inputTokens((int) getSafePromptTokens(usage))

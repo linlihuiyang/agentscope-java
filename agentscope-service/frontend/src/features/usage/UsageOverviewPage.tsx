@@ -21,7 +21,7 @@ import { Link } from 'react-router-dom';
 import { useControlPlaneScope } from '@/app/ScopeContext';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { formatCost, formatCoverage, fetchUsageAgents, fetchUsageSummary, fetchUsageTimeseries } from './api';
+import { formatCost, formatCoverage, fetchUsageAgents, fetchUsageModels, fetchUsageSummary, fetchUsageTimeseries } from './api';
 
 const ranges = { '24h': 24 * 60 * 60 * 1000, '7d': 7 * 24 * 60 * 60 * 1000, '30d': 30 * 24 * 60 * 60 * 1000 };
 
@@ -35,6 +35,7 @@ export default function UsageOverviewPage() {
   }, [range, scope.namespace, scope.tenant]);
   const summary = useQuery({ queryKey: ['usage-summary', params], queryFn: () => fetchUsageSummary(params) });
   const agents = useQuery({ queryKey: ['usage-agents', params], queryFn: () => fetchUsageAgents(params) });
+  const models = useQuery({ queryKey: ['usage-models', params], queryFn: () => fetchUsageModels(params) });
   const trend = useQuery({ queryKey: ['usage-trend', params], queryFn: () => fetchUsageTimeseries({ ...params, bucket: range === '24h' ? '1h' : '1d' }) });
   const data = summary.data;
   const maxTokens = Math.max(1, ...(trend.data?.items.map((item) => item.summary.totalTokens) || [1]));
@@ -88,6 +89,24 @@ export default function UsageOverviewPage() {
         </CardContent>
       </Card>
     </div>
+
+    <Card>
+      <CardHeader><CardTitle>Model distribution</CardTitle><CardDescription>Known estimated cost by currency for the selected range; each currency is shown separately and never summed.</CardDescription></CardHeader>
+      <CardContent>
+        {models.isLoading ? <p className="text-sm text-muted-foreground">Loading…</p> : !models.data?.items.length ? <p className="text-sm text-muted-foreground">No model usage in this range.</p> : <div className="overflow-x-auto"><table className="w-full text-sm">
+          <thead><tr className="border-b text-left text-xs text-muted-foreground"><th className="py-2">Model</th><th>Tokens</th><th>Known estimated cost</th><th>Coverage</th></tr></thead>
+          <tbody>{models.data.items.map((item) => {
+            const label = item.modelConfigRef || [item.provider, item.model].filter(Boolean).join('/') || '—';
+            return <tr key={label} className="border-b last:border-0">
+              <td className="py-3 font-medium">{label}</td>
+              <td>{item.summary.totalTokens.toLocaleString()}</td>
+              <td>{formatCost(item.summary.costs)}</td>
+              <td>{formatCoverage(item.summary)}</td>
+            </tr>;
+          })}</tbody>
+        </table></div>}
+      </CardContent>
+    </Card>
   </div>;
 }
 

@@ -178,12 +178,12 @@ final class ResponsesHelper {
                 .time(time)
                 .reportedFields(
                         Set.of(
-                                "inputTokens",
-                                "outputTokens",
-                                "cachedTokens",
-                                "cacheCreationTokens",
-                                "reasoningTokens",
-                                "time"))
+                                ChatUsage.INPUT_TOKENS,
+                                ChatUsage.OUTPUT_TOKENS,
+                                ChatUsage.CACHED_TOKENS,
+                                ChatUsage.CACHE_CREATION_TOKENS,
+                                ChatUsage.REASONING_TOKENS,
+                                ChatUsage.TIME))
                 .build();
     }
 }

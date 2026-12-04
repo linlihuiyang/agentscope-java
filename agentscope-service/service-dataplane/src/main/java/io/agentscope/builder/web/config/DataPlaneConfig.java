@@ -33,6 +33,7 @@ import io.agentscope.builder.web.share.AgentAclService;
 import io.agentscope.builder.web.share.AgentVisibilityResolver;
 import io.agentscope.builder.web.share.JpaAgentVisibilityResolver;
 import io.agentscope.builder.web.workspace.SharedWorkspacePaths;
+import io.agentscope.core.model.AttributedModel;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
@@ -105,11 +106,14 @@ public class DataPlaneConfig {
     @ConditionalOnExpression("'${builder.dashscope.api-key:${claw.dashscope.api-key:}}' != ''")
     public Model dashscopeModel() {
         log.info("Building DashScopeChatModel: model={}", dashscopeModelName);
-        return DashScopeChatModel.builder()
-                .apiKey(dashscopeApiKey)
-                .modelName(dashscopeModelName)
-                .stream(dashscopeStream)
-                .build();
+        return new AttributedModel(
+                DashScopeChatModel.builder()
+                        .apiKey(dashscopeApiKey)
+                        .modelName(dashscopeModelName)
+                        .stream(dashscopeStream)
+                        .build(),
+                "dashscope",
+                null);
     }
 
     /**

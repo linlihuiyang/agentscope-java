@@ -480,3 +480,27 @@ POST /api/v1/model-prices/{id}/versions
 - Session Budget 与新 PricingCatalog/UsageLedger 的统一迁移。
 
 这些延期事项不影响首期成本观测，但文档和 Console 不得暗示其已经具备。
+
+## 14. 审查修复约束
+
+### 14.1 真实事件链与游标
+
+Managed 事件必须从实际 Agent/模型配置快照携带 `model_config_ref`、Provider 和原始 Model，测试不得只在 Projector 输入中手工补字段。Dataplane 在调用准备阶段输出不含 Prompt 和工具参数的 `model.started` 元数据，结束事件更新同一事实并填写 `EndedAt`。Control Plane 通过 `root_session_id` 查找根 Session，子 Agent 事实继承根 Agent 的身份与名称快照；查找失败时归入 `unattributed`，不得按名称猜测。
+
+Projector 状态必须区分“尚未初始化”和“已初始化为事件 0”。首次启动只跳过初始化前已经存在的事件，初始化完成后到达的事件必须逐条处理。External 没有调用或 Attempt 标识时可以按 Session 降级，Managed 不得用 Session 聚合冒充调用级事实。
+
+### 14.2 非法用量与修订
+
+事件数值解析必须拒绝非整数、溢出和非法字符串，并将对应事实保存为 `usage_invalid`，不得静默转为零或阻塞后续事件。Ledger 在处理新 Revision 时比较同一事实的累计 Token 字段；异常倒退保留 Revision 和诊断快照，但不产生可信成本。
+
+### 14.3 聚合与下钻
+
+Usage Repository 为 Summary、Agent、Time Series、Model、Session 和 Invocation 聚合提供统一合同，Memory 与 PostgreSQL 必须通过相同合同测试。PostgreSQL 在 SQL 中完成过滤、分组、排序和限制，明细继续使用游标分页；Query 不再为了汇总读取全部事实。Agent 详情同时返回直接与含子级汇总，执行树保留单条事实下钻。
+
+### 14.4 代码边界与清理
+
+价格创建及未计价重估由 Usage 应用服务编排，HTTP Handler 只解码、调用和映射。共享 Usage 规范化、价格匹配键和 Token 字段名称集中定义；Memory/Postgres 仅保留存储差异。删除无调用方的价格路由和前端请求函数，不为审查之外的扩展预留接口。
+
+### 14.5 验证
+
+每项修复先增加能够复现原问题的失败测试，再实施并运行对应模块测试。最终验证真实 Managed 事件投影、双 Adapter 聚合合同、前端页面请求和完整构建；PostgreSQL 与百万事实性能基准仍需在具备相应环境时单独验收。

@@ -739,6 +739,30 @@ func TestStaleManagedTurnCannotFailRetryAttempt(t *testing.T) {
 	}
 }
 
+func TestManagedModelEventPreservesProviderPricingMetadata(t *testing.T) {
+	event := managedReportToSessionEvent(&managedSessionEventReport{
+		ID: "evt-model-started", Type: "model.started", Seq: 2,
+		Payload: map[string]any{
+			"model_call_id": "call-1", "model": "qwen-max", "provider": "dashscope",
+			"model_config_ref": "default/model-1", "run_id": "run-1", "started_at": int64(1000),
+			"root_session_id": "root-1", "execution_node_id": "child-1", "parent_execution_node_id": "root-1",
+			"agent_definition_ref": "root/child", "agent_definition_version": "7",
+		},
+	})
+	var metadata map[string]any
+	if err := json.Unmarshal(event.FrameworkMeta, &metadata); err != nil {
+		t.Fatal(err)
+	}
+	if metadata["model_call_id"] != "call-1" || metadata["model"] != "qwen-max" ||
+		metadata["provider"] != "dashscope" || metadata["model_config_ref"] != "default/model-1" ||
+		metadata["run_id"] != "run-1" || metadata["root_session_id"] != "root-1" ||
+		metadata["execution_node_id"] != "child-1" || metadata["parent_execution_node_id"] != "root-1" ||
+		metadata["agent_definition_ref"] != "root/child" || metadata["agent_definition_version"] != "7" ||
+		metadata["started_at"] != float64(1000) {
+		t.Fatalf("model pricing metadata lost: %+v", metadata)
+	}
+}
+
 func TestManagedThinkingPreservesRecordedContentAndTruncation(t *testing.T) {
 	event := managedReportToSessionEvent(&managedSessionEventReport{
 		ID: "evt-thinking", Type: "agent.thinking", Seq: 2,

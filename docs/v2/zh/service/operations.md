@@ -88,13 +88,21 @@ pg_restore --no-owner --no-acl --dbname="$RESTORE_DATABASE_URL" backup/database.
 
 打开 **Usage & cost**，按时间范围和顶层 Agent 查看输入、输出、总 Token、模型调用数、已知估算 Token 成本与成本覆盖率。顶层 Agent 的总量包含全部后代，但每次模型调用只计算一次。进入 Agent 后可以继续检查执行节点和单条用量事实。这里的金额是根据上报用量与配置价格得到的运营估算，不是厂商账单；不包含非 Token 费用、税费、折扣或汇率换算。
 
-管理员在 **Model prices** 中配置每百万 Token 的费率。模型配置精确价格优先于 Provider + Model 回退价格；同一匹配级别中，Tenant 覆盖价优先于平台默认价。未单独配置缓存读取或缓存写入费率时，使用普通输入费率。零表示有效的免费价格。每次保存都会新增不可变版本，系统按模型调用开始时间选择版本，因此后续调价不会改写历史金额。
+每条用量事实记录了模型调用解析出的 Provider 与 Model，以及声明式 Agent 提供的模型配置引用（`modelConfigRef`）。产品 Managed Agent 通过 ModelRegistry 解析模型，因此 `modelConfigRef` 保持为空，只能以真实 Provider + Model 回退价格计价；系统不会编造配置引用，也不会读取厂商的实时价格或账单。模型分布按 `modelConfigRef` 分组，没有配置引用时按 `provider` 与 `model` 分组，因此可以在每个下钻视图中用同一套配置价格核对结果。
+
+管理员在 **Model prices** 中配置每百万 Token 的费率。模型配置精确价格优先于 Provider + Model 回退价格；同一匹配级别中，Tenant 覆盖价优先于平台默认价。未单独配置缓存读取或缓存写入费率时，使用普通输入费率。零表示有效的免费价格。每次保存都会新增不可变版本，系统按模型调用开始时间选择版本，因此后续调价不会改写历史金额。新建版本还会重估此前 `unpriced` 的事实；如果重估失败，已创建的版本会保留，可通过 `POST /api/v1/model-prices/reprice` 重试，不会删除该版本。重试默认重估全部 Tenant，与平台级价格创建时的全租户重估一致；传 `?tenant=<id>` 可限定为单个 Tenant。
 
 已知成本只包含 `priced` 事实，必须与成本覆盖率一起解读：80% 表示 10 次已结束调用中有 8 次完成计价，并不意味着页面金额就是完整总成本。`partial`、`unpriced`、`usage_unavailable` 和 `usage_invalid` 用于说明其他事实未进入已知成本的原因。厂商明确上报的零与未上报字段含义不同。USD 与 CNY 金额分别展示，不直接相加。
 
-用量投影异步执行，`as_of` 表示当前数据水位。Projector 停止不会阻断普通 Agent 执行；修复 Control Plane 或数据库问题后，它会从持久游标继续处理，并在匹配价格版本可用后为原有未计价事实补价。本版本中 Session Budget 准入仍是独立链路：Console 中修改价格不会悄悄改变已有预算配置或执行策略。
+一次模型调用在进入 completed、failed 或 cancelled 终态之前记为运行中。即使缺少 `endedAt`，终态 `CallStatus` 仍是判定完成的依据；迟到的开始事件可以补全缺失元数据，但不能把已完成事实改回运行中。运行中调用与已结束调用分开统计，并且不进入成本覆盖率的分母，因此页面仍有运行中工作时，已知成本还没有达到最终结果。
 
-对应接口包括 `GET /api/v1/usage/summary`、`GET /api/v1/usage/timeseries`、`GET /api/v1/usage/agents`、`GET /api/v1/usage/agents/{agentId}/tree` 和 `GET /api/v1/usage/facts`。管理员可以使用 `GET`、`POST /api/v1/model-prices`。访问仍受现有 Tenant、Namespace 和资源权限约束。
+External 来源无法提供模型调用或 Attempt 标识时，可以按 Session 粒度降级记录。Managed 工作不能降级为 Session 聚合后再冒充单次模型调用。事实的 `granularity` 与 `reportedFields` 会让这种限制可见，无法解析的根归属显示为 `unattributed`。Session 或 Attempt 粒度的事实不参与抬高模型调用覆盖率；分母没有意义时返回覆盖率不可用，而不是返回零。
+
+用量投影异步执行，`as_of` 表示当前数据水位。Projector 停止不会阻断普通 Agent 执行；修复 Control Plane 或数据库问题后，它会从持久游标继续处理，并在匹配价格版本可用后为原有未计价事实补价。事实分页另用稳定的 ID 游标：传 `afterId` 与 `limit`，在 `hasMore` 为真时用返回的 `nextAfterId` 继续读取。事实 ID 的分配、提交与游标读取是串行化的，因此已经推进的游标不会跳过稍后以更小 ID 提交的事实。游标丢失，或时间范围、Agent、统计口径与过滤条件变化时，应从第一页重新开始，不要继续沿用旧的 `nextAfterId`。本版本中 Session Budget 准入仍是独立链路：Console 中修改价格不会悄悄改变已有预算配置或执行策略。
+
+所有下钻请求共用同一组过滤条件。`scope=direct` 只统计所选 Agent 或节点，`scope=inclusive` 统计该根或节点及其整棵子树，每条事实只计一次。选择执行节点时传 `nodeId`，它按子树口径工作；`executionNodeId` 只保留对该单节点的精确等值过滤。`GET /api/v1/usage/models`、`GET /api/v1/usage/sessions` 和 `GET /api/v1/usage/invocations` 都接受 `agentId`、`scope`、`nodeId`、`sessionId` 与 `invocationId`，因此点击 Session、Invocation 或节点会以同样的过滤条件重新发起全部聚合。Agent 树接口返回的 `directSummary`、`inclusiveSummary` 与节点总量由服务端聚合计算，不由已加载的事实页重新汇总。Agent 下钻当前按该 Agent 的全部历史用量展示，不继承总览的时间范围。
+
+对应接口包括 `GET /api/v1/usage/summary`、`GET /api/v1/usage/timeseries`、`GET /api/v1/usage/agents`、`GET /api/v1/usage/models`、`GET /api/v1/usage/sessions`、`GET /api/v1/usage/invocations`、`GET /api/v1/usage/agents/{agentId}/tree` 和 `GET /api/v1/usage/facts`。管理员可以使用 `GET`、`POST /api/v1/model-prices` 以及 `POST /api/v1/model-prices/reprice`。访问仍受现有 Tenant、Namespace 和资源权限约束。
 
 <span id="troubleshooting"></span>
 

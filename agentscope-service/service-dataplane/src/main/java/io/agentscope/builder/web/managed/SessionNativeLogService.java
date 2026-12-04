@@ -32,6 +32,7 @@ import io.agentscope.core.session.SessionLog;
 import io.agentscope.core.session.SessionLogExporter;
 import io.agentscope.core.session.SessionLogStore;
 import java.util.ArrayDeque;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -148,11 +149,35 @@ public class SessionNativeLogService {
     }
 
     public void register(ManagedSessionDto session) {
-        if (sources.existsById(session.id())) return;
+        if (sources.existsById(session.id())) {
+            sources.findById(session.id())
+                    .ifPresent(
+                            source -> {
+                                boolean changed = false;
+                                if (source.parentSessionId == null
+                                        && source.agentDefinitionRef == null) {
+                                    source.agentDefinitionRef =
+                                            escapeDefinitionSegment(session.agentId());
+                                    changed = true;
+                                }
+                                if (source.parentSessionId == null
+                                        && source.agentDefinitionVersion == null
+                                        && session.agentVersion() != null) {
+                                    source.agentDefinitionVersion =
+                                            String.valueOf(session.agentVersion());
+                                    changed = true;
+                                }
+                                if (changed) sources.save(source);
+                            });
+            return;
+        }
         var source = new SessionExportSourceEntity();
         source.sessionId = session.id();
         source.userId = session.ownerId();
         source.agentId = HarnessAgentBuildService.sessionLogAgentId(session);
+        source.agentDefinitionRef = escapeDefinitionSegment(session.agentId());
+        source.agentDefinitionVersion =
+                session.agentVersion() == null ? null : String.valueOf(session.agentVersion());
         sources.save(source);
     }
 
@@ -163,11 +188,13 @@ public class SessionNativeLogService {
         attribution.put("session_id", session);
         attribution.put("execution_node_id", session);
         if (source != null) {
-            attribution.put("agent_definition_ref", source.agentId);
+            if (source.agentDefinitionRef != null)
+                attribution.put("agent_definition_ref", source.agentDefinitionRef);
+            if (source.agentDefinitionVersion != null)
+                attribution.put("agent_definition_version", source.agentDefinitionVersion);
+            attribution.put("root_session_id", rootSessionId(source));
             if (source.parentSessionId != null) {
                 attribution.put("parent_execution_node_id", source.parentSessionId);
-            } else {
-                attribution.put("root_session_id", session);
             }
         }
         return new SessionExportSink() {
@@ -226,6 +253,17 @@ public class SessionNativeLogService {
         };
     }
 
+    private String rootSessionId(SessionExportSourceEntity source) {
+        var visited = new HashSet<String>();
+        var current = source;
+        while (current.parentSessionId != null) {
+            if (!visited.add(current.sessionId)) return "unattributed";
+            current = sources.findById(current.parentSessionId).orElse(null);
+            if (current == null) return "unattributed";
+        }
+        return visited.add(current.sessionId) ? current.sessionId : "unattributed";
+    }
+
     public SessionLog open(ManagedSessionDto session) {
         var context =
                 RuntimeContext.builder().userId(session.ownerId()).sessionId(session.id()).build();
@@ -254,15 +292,21 @@ public class SessionNativeLogService {
 
     /** Resolve only descendants recorded in the owner's native logs, never arbitrary session IDs. */
     public Map<String, SessionLog> descendants(ManagedSessionDto parent) {
+        record PendingNode(String sessionId, SessionLog log, String definitionRef) {}
         var result = new LinkedHashMap<String, SessionLog>();
-        var pending = new ArrayDeque<SessionLog>();
-        pending.add(open(parent));
+        var pending = new ArrayDeque<PendingNode>();
+        pending.add(
+                new PendingNode(
+                        parent.id(), open(parent), escapeDefinitionSegment(parent.agentId())));
+        String definitionVersion =
+                parent.agentVersion() == null ? null : String.valueOf(parent.agentVersion());
         while (!pending.isEmpty()) {
-            var log = pending.removeFirst();
-            for (var event : log.scan(0, log.head().seq())) {
+            var node = pending.removeFirst();
+            for (var event : node.log().scan(0, node.log().head().seq())) {
                 if (!event.type().equals("subagent/spawned")) continue;
                 String id = (String) event.data().get("childSessionId");
                 String agent = (String) event.data().get("childLogAgentId");
+                String childDefinition = (String) event.data().get("childAgentId");
                 if (id == null || agent == null || id.equals(parent.id()) || result.containsKey(id))
                     continue;
                 if (result.size() >= 256)
@@ -277,7 +321,14 @@ public class SessionNativeLogService {
                 source.sessionId = id;
                 source.userId = parent.ownerId();
                 source.agentId = agent;
-                source.parentSessionId = parent.id();
+                source.parentSessionId = node.sessionId();
+                String definitionRef =
+                        node.definitionRef()
+                                + "/"
+                                + escapeDefinitionSegment(
+                                        childDefinition == null ? agent : childDefinition);
+                source.agentDefinitionRef = definitionRef;
+                source.agentDefinitionVersion = definitionVersion;
                 sources.save(source);
                 var child =
                         store.open(
@@ -287,11 +338,15 @@ public class SessionNativeLogService {
                                         .sessionId(id)
                                         .build());
                 result.put(id, child);
-                pending.add(child);
+                pending.add(new PendingNode(id, child, definitionRef));
                 refresh(id);
             }
         }
         return result;
+    }
+
+    private static String escapeDefinitionSegment(String value) {
+        return value.replace("~", "~0").replace("/", "~1");
     }
 
     public void refreshDescendant(ManagedSessionDto parent, String child) {

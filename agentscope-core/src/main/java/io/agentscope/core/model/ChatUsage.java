@@ -28,6 +28,17 @@ import java.util.Set;
  */
 public class ChatUsage {
 
+    public static final String INPUT_TOKENS = "inputTokens";
+    public static final String OUTPUT_TOKENS = "outputTokens";
+    public static final String CACHED_TOKENS = "cachedTokens";
+    public static final String CACHE_CREATION_TOKENS = "cacheCreationTokens";
+    public static final String REASONING_TOKENS = "reasoningTokens";
+    public static final String TOOL_USE_PROMPT_TOKENS = "toolUsePromptTokens";
+    public static final String TIME = "time";
+
+    private static final Set<String> LEGACY_REPORTED_FIELDS =
+            Set.of(INPUT_TOKENS, OUTPUT_TOKENS, TIME);
+
     private final int inputTokens;
     private final int outputTokens;
     private final int cachedTokens;
@@ -242,7 +253,17 @@ public class ChatUsage {
         if (reportedFields != null) {
             return reportedFields.contains(field);
         }
-        return Set.of("inputTokens", "outputTokens", "time").contains(field);
+        return LEGACY_REPORTED_FIELDS.contains(field);
+    }
+
+    /**
+     * Merges fields reported by this usage into an accumulator. Legacy usage contributes input,
+     * output, and time.
+     *
+     * @param target mutable accumulator receiving reported field names
+     */
+    public void mergeReportedFieldsInto(Set<String> target) {
+        target.addAll(reportedFields == null ? LEGACY_REPORTED_FIELDS : reportedFields);
     }
 
     /**

@@ -1,0 +1,39 @@
+/*
+ * Copyright 2024-2026 the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.agentscope.builder.web.config;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
+
+class DataPlaneConfigTest {
+
+    @Test
+    void defaultDashScopeModelDeclaresTrustedProviderWithoutNetworkAccess() {
+        var config = new DataPlaneConfig();
+        ReflectionTestUtils.setField(config, "dashscopeApiKey", "offline-test-key");
+        ReflectionTestUtils.setField(config, "dashscopeModelName", "qwen-max");
+        ReflectionTestUtils.setField(config, "dashscopeStream", true);
+
+        var model = config.dashscopeModel();
+
+        assertEquals("qwen-max", model.getModelName());
+        assertEquals("dashscope", model.getProvider());
+        assertNull(model.getModelConfigRef());
+    }
+}

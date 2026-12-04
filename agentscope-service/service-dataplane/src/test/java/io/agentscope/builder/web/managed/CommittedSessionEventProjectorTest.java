@@ -34,6 +34,8 @@ class CommittedSessionEventProjectorTest {
         var data = new LinkedHashMap<String, Object>();
         data.put("modelCallId", "call-1");
         data.put("model", "qwen-max");
+        data.put("provider", "dashscope");
+        data.put("modelConfigRef", "default/model-1");
         data.put("status", "completed");
         data.put("startedAt", 1_000L);
         data.put(
@@ -62,7 +64,7 @@ class CommittedSessionEventProjectorTest {
                         "execution_node_id", "session-1",
                         "parent_execution_node_id", "root-1",
                         "agent_definition_ref", "agent-1",
-                        "model_config_ref", "default/model-1");
+                        "agent_definition_version", "7");
 
         var projected = CommittedSessionEventProjector.project(event, attribution).orElseThrow();
 
@@ -73,9 +75,78 @@ class CommittedSessionEventProjectorTest {
         assertEquals("session-1", projected.payload().get("execution_node_id"));
         assertEquals("root-1", projected.payload().get("parent_execution_node_id"));
         assertEquals("agent-1", projected.payload().get("agent_definition_ref"));
+        assertEquals("7", projected.payload().get("agent_definition_version"));
+        assertEquals("run-1", projected.payload().get("run_id"));
+        assertEquals("dashscope", projected.payload().get("provider"));
         assertEquals("default/model-1", projected.payload().get("model_config_ref"));
         assertFalse(projected.payload().containsKey("messages"));
         assertFalse(projected.payload().containsKey("prompt"));
         assertTrue(projected.payload().containsKey("usage"));
+    }
+
+    @Test
+    void dispatchProjectsModelStartedWithOnlyPricingMetadataAndNoRequestContent() {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("modelCallId", "call-1");
+        data.put("attemptId", "call-1");
+        data.put("model", "qwen-max");
+        data.put("provider", "dashscope");
+        data.put("modelConfigRef", "default/model-1");
+        data.put("startedAt", 1_000L);
+        data.put("purpose", "REASONING");
+        data.put("messages", java.util.List.of(Map.of("content", "private prompt")));
+        data.put("tools", java.util.List.of(Map.of("name", "private_tool")));
+        SessionEvent event =
+                new SessionEvent(
+                        1,
+                        "event-dispatch",
+                        1,
+                        1_000L,
+                        "model/dispatch",
+                        "run-1",
+                        "turn-1",
+                        false,
+                        JsonUtils.getJsonCodec().toJson(data));
+        Map<String, Object> attribution =
+                Map.of(
+                        "session_id", "session-1",
+                        "root_session_id", "session-1",
+                        "execution_node_id", "session-1",
+                        "agent_definition_ref", "agent-1",
+                        "agent_definition_version", "7");
+
+        var projectedEvent = CommittedSessionEventProjector.project(event, attribution);
+
+        assertTrue(projectedEvent.isPresent(), "model/dispatch must produce model.started");
+        var projected = projectedEvent.orElseThrow();
+        assertEquals("model.started", projected.type());
+        assertEquals(
+                Set.of(
+                        "schema_version",
+                        "turn_id",
+                        "run_id",
+                        "source",
+                        "session_id",
+                        "root_session_id",
+                        "execution_node_id",
+                        "agent_definition_ref",
+                        "agent_definition_version",
+                        "model_call_id",
+                        "model",
+                        "provider",
+                        "model_config_ref",
+                        "started_at",
+                        "status"),
+                projected.payload().keySet());
+        assertEquals("call-1", projected.payload().get("model_call_id"));
+        assertEquals("qwen-max", projected.payload().get("model"));
+        assertEquals("dashscope", projected.payload().get("provider"));
+        assertEquals("default/model-1", projected.payload().get("model_config_ref"));
+        assertEquals("run-1", projected.payload().get("run_id"));
+        assertEquals("7", projected.payload().get("agent_definition_version"));
+        assertEquals(1_000L, ((Number) projected.payload().get("started_at")).longValue());
+        assertFalse(projected.payload().containsKey("messages"));
+        assertFalse(projected.payload().containsKey("tools"));
+        assertFalse(projected.payload().containsKey("usage"));
     }
 }

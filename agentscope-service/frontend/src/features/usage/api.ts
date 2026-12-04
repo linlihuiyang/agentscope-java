@@ -100,7 +100,66 @@ export interface PriceVersion {
   createdAt?: string;
 }
 
-function query(params: Record<string, string | number | undefined>) {
+export type UsageScope = 'direct' | 'inclusive';
+
+export interface UsageQueryParams {
+  tenant?: string;
+  namespace?: string;
+  start?: string;
+  end?: string;
+  agentId?: string;
+  rootSessionId?: string;
+  sessionId?: string;
+  invocationId?: string;
+  executionNodeId?: string;
+  nodeId?: string;
+  scope?: UsageScope;
+  modelConfigRef?: string;
+  provider?: string;
+  model?: string;
+  granularity?: string;
+  pricingStatus?: string;
+  afterId?: string;
+  limit?: string;
+  bucket?: string;
+}
+
+export interface ModelUsage {
+  modelConfigRef?: string;
+  provider?: string;
+  model?: string;
+  summary: UsageSummary;
+}
+
+export interface SessionUsage {
+  sessionId: string;
+  summary: UsageSummary;
+}
+
+export interface InvocationUsage {
+  invocationId: string;
+  summary: UsageSummary;
+}
+
+export interface ExecutionNodeUsage {
+  executionNodeId: string;
+  summary: UsageSummary;
+}
+
+export interface UsageFactPage {
+  items: UsageFact[];
+  asOf: string;
+  hasMore: boolean;
+  nextAfterId: number;
+}
+
+export interface AgentUsageTreeResponse extends UsageFactPage {
+  directSummary: UsageSummary;
+  inclusiveSummary: UsageSummary;
+  nodes: ExecutionNodeUsage[];
+}
+
+function query(params: UsageQueryParams) {
   const q = new URLSearchParams();
   Object.entries(params).forEach(([key, value]) => {
     if (value !== undefined && value !== '') q.set(key, String(value));
@@ -109,24 +168,36 @@ function query(params: Record<string, string | number | undefined>) {
   return text ? `?${text}` : '';
 }
 
-export function fetchUsageSummary(params: Record<string, string | undefined>) {
+export function fetchUsageSummary(params: UsageQueryParams) {
   return api.get<UsageSummary>(`/api/v1/usage/summary${query(params)}`);
 }
 
-export function fetchUsageAgents(params: Record<string, string | undefined>) {
+export function fetchUsageAgents(params: UsageQueryParams) {
   return api.get<{ items: AgentUsage[] }>(`/api/v1/usage/agents${query(params)}`);
 }
 
-export function fetchUsageTimeseries(params: Record<string, string | undefined>) {
+export function fetchUsageTimeseries(params: UsageQueryParams) {
   return api.get<{ items: UsageBucket[] }>(`/api/v1/usage/timeseries${query(params)}`);
 }
 
-export function fetchAgentUsageTree(agentId: string, params: Record<string, string | undefined>) {
-  return api.get<{ items: UsageFact[]; asOf: string }>(`/api/v1/usage/agents/${encodeURIComponent(agentId)}/tree${query(params)}`);
+export function fetchUsageModels(params: UsageQueryParams) {
+  return api.get<{ items: ModelUsage[] }>(`/api/v1/usage/models${query(params)}`);
 }
 
-export function fetchUsageFacts(params: Record<string, string | number | undefined>) {
-  return api.get<{ items: UsageFact[]; asOf: string }>(`/api/v1/usage/facts${query(params)}`);
+export function fetchUsageSessions(params: UsageQueryParams) {
+  return api.get<{ items: SessionUsage[] }>(`/api/v1/usage/sessions${query(params)}`);
+}
+
+export function fetchUsageInvocations(params: UsageQueryParams) {
+  return api.get<{ items: InvocationUsage[] }>(`/api/v1/usage/invocations${query(params)}`);
+}
+
+export function fetchUsageFacts(params: UsageQueryParams) {
+  return api.get<UsageFactPage>(`/api/v1/usage/facts${query(params)}`);
+}
+
+export function fetchAgentUsageTree(agentId: string, params: UsageQueryParams) {
+  return api.get<AgentUsageTreeResponse>(`/api/v1/usage/agents/${encodeURIComponent(agentId)}/tree${query(params)}`);
 }
 
 export function fetchModelPrices(tenant: string) {

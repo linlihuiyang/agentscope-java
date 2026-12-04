@@ -71,6 +71,7 @@ public final class CommittedSessionEventProjector {
                     case "run/end" -> "run.ended";
                     case "request/prepared" -> "item.started";
                     case "model/chunk" -> "item.delta";
+                    case "model/dispatch" -> "model.started";
                     case "message/user", "message/assistant", "tool/result", "turn/output" ->
                             "item.completed";
                     case "model/end" ->
@@ -149,12 +150,17 @@ public final class CommittedSessionEventProjector {
                 payload.put("content", publicContent(chunk.get("content")));
                 payload.put("message_id", chunk.get("id"));
             }
-        } else if (type.equals("usage.recorded") || type.equals("model.completed")) {
+        } else if (type.equals("model.started")
+                || type.equals("usage.recorded")
+                || type.equals("model.completed")) {
             payload.put("model_call_id", data.get("modelCallId"));
             payload.put("model", data.get("model"));
-            payload.put("status", data.get("status"));
-            if (data.get("startedAt") != null) payload.put("started_at", data.get("startedAt"));
-            payload.put("ended_at", event.occurredAt());
+            payload.put("status", data.getOrDefault("status", "in_progress"));
+            if (data.get("provider") != null) payload.put("provider", data.get("provider"));
+            if (data.get("modelConfigRef") != null)
+                payload.put("model_config_ref", data.get("modelConfigRef"));
+            payload.put("started_at", data.getOrDefault("startedAt", event.occurredAt()));
+            if (!type.equals("model.started")) payload.put("ended_at", event.occurredAt());
             for (String key :
                     List.of(
                             "session_id",
@@ -164,12 +170,15 @@ public final class CommittedSessionEventProjector {
                             "agent_definition_ref",
                             "agent_definition_version",
                             "model_config_ref")) {
-                if (attribution.get(key) != null) payload.put(key, attribution.get(key));
+                if (!payload.containsKey(key) && attribution.get(key) != null)
+                    payload.put(key, attribution.get(key));
             }
-            if ("REASONING".equals(data.get("purpose")))
-                payload.put("item_id", "item_model_" + data.get("modelCallId"));
-            if (data.get("usage") != null) payload.put("usage", data.get("usage"));
-            payload.put("scope", "session_only");
+            if (!type.equals("model.started")) {
+                if ("REASONING".equals(data.get("purpose")))
+                    payload.put("item_id", "item_model_" + data.get("modelCallId"));
+                if (data.get("usage") != null) payload.put("usage", data.get("usage"));
+                payload.put("scope", "session_only");
+            }
         } else if (type.startsWith("input.")) {
             payload.put("status", type.substring(6));
             Object id =

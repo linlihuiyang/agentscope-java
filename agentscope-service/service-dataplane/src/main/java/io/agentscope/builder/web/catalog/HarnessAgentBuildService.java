@@ -35,7 +35,9 @@ import io.agentscope.builder.web.toolbus.ToolConfirmationMiddleware;
 import io.agentscope.builder.web.toolbus.ToolEventBus;
 import io.agentscope.builder.web.toolbus.ToolNotificationMiddleware;
 import io.agentscope.builder.web.workspace.SharedWorkspacePaths;
+import io.agentscope.core.model.AttributedModel;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ModelRegistry;
 import io.agentscope.core.permission.PermissionBehavior;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionMode;
@@ -118,6 +120,12 @@ public class HarnessAgentBuildService {
      */
     private static String agentIdSegment(String value) {
         return value == null ? "" : AGENT_ID_UNSAFE_CHARS.matcher(value).replaceAll("-");
+    }
+
+    static Model resolveModel(String modelName, String modelConfigRef, Model defaultModel) {
+        if (modelName == null || modelName.isBlank()) return defaultModel;
+        Model resolved = ModelRegistry.resolve(modelName);
+        return new AttributedModel(resolved, resolved.getProvider(), modelConfigRef);
     }
 
     private static final String COLLABORATION_MCP_NAME = "controlplane-collaboration";
@@ -365,6 +373,7 @@ public class HarnessAgentBuildService {
         String description = snapshot.description();
         String sysPrompt = snapshot.system();
         String modelName = snapshot.model();
+        String modelConfigRef = snapshot.modelConfigRef();
         Integer maxIters = snapshot.maxIters();
         var skillRepos = snapshot.skillRepositories();
         var contextPolicy = ContextPolicy.defaults();
@@ -391,6 +400,7 @@ public class HarnessAgentBuildService {
             }
             if (overrides.get("model") instanceof String s) {
                 modelName = s;
+                modelConfigRef = null;
             }
             if (overrides.get("maxIters") instanceof Number n) {
                 maxIters = n.intValue();
@@ -417,10 +427,9 @@ public class HarnessAgentBuildService {
             b.maxIters(maxIters);
         }
         // Model: prefer per-agent override, fall back to the data-plane default model.
-        if (modelName != null && !modelName.isBlank()) {
-            b.model(modelName);
-        } else if (model != null) {
-            b.model(model);
+        Model selectedModel = resolveModel(modelName, modelConfigRef, model);
+        if (selectedModel != null) {
+            b.model(selectedModel);
         }
         b.workspace(workspace);
         b.stateStore(agentStateStore);

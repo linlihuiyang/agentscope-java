@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -114,9 +113,10 @@ func (r *usageRepo) RecordUsageFact(ctx context.Context, fact *store.UsageFact) 
 }
 
 func (r *usageRepo) UsageFactByKey(ctx context.Context, tenant, source, externalFactID string) (*store.UsageFact, error) {
+	var id int64
 	var raw []byte
-	err := r.pool.QueryRow(ctx, `SELECT snapshot FROM usage_facts
-		WHERE tenant=$1 AND source=$2 AND external_fact_id=$3`, tenant, source, externalFactID).Scan(&raw)
+	err := r.pool.QueryRow(ctx, `SELECT id, snapshot FROM usage_facts
+		WHERE tenant=$1 AND source=$2 AND external_fact_id=$3`, tenant, source, externalFactID).Scan(&id, &raw)
 	if err == pgx.ErrNoRows {
 		return nil, store.ErrNotFound
 	}
@@ -127,12 +127,16 @@ func (r *usageRepo) UsageFactByKey(ctx context.Context, tenant, source, external
 	if err := json.Unmarshal(raw, &fact); err != nil {
 		return nil, err
 	}
+	fact.ID = id
 	return &fact, nil
 }
 
 func usageFilterSQL(f store.UsageFactFilter) ([]string, []any) {
+	return usageFilterSQLWithArgs(f, nil)
+}
+
+func usageFilterSQLWithArgs(f store.UsageFactFilter, args []any) ([]string, []any) {
 	conds := []string{"TRUE"}
-	args := make([]any, 0)
 	add := func(condition string, value any) {
 		args = append(args, value)
 		conds = append(conds, fmt.Sprintf(condition, len(args)))
@@ -149,8 +153,23 @@ func usageFilterSQL(f store.UsageFactFilter) ([]string, []any) {
 	if f.RootSessionID != "" {
 		add("root_session_id=$%d", f.RootSessionID)
 	}
+	if f.SessionID != "" {
+		add("snapshot->>'sessionId'=$%d", f.SessionID)
+	}
+	if f.InvocationID != "" {
+		add("snapshot->>'invocationId'=$%d", f.InvocationID)
+	}
 	if f.ExecutionNodeID != "" {
 		add("execution_node_id=$%d", f.ExecutionNodeID)
+	}
+	if f.NodeID != "" {
+		if f.Scope == store.UsageScopeDirect {
+			add("execution_node_id=$%d", f.NodeID)
+		} else {
+			conds = append(conds, "execution_node_id IN (SELECT execution_node_id FROM usage_descendants)")
+		}
+	} else if f.Scope == store.UsageScopeDirect && f.ExecutionNodeID == "" {
+		conds = append(conds, "execution_node_id IS NOT NULL", "root_session_id IS NOT NULL", "execution_node_id=root_session_id")
 	}
 	if f.ModelConfigRef != "" {
 		add("model_config_ref=$%d", f.ModelConfigRef)
@@ -180,31 +199,8 @@ func usageFilterSQL(f store.UsageFactFilter) ([]string, []any) {
 }
 
 func (r *usageRepo) ListUsageFacts(ctx context.Context, filter store.UsageFactFilter) ([]*store.UsageFact, error) {
-	conds, args := usageFilterSQL(filter)
-	limit := filter.Limit
-	if limit <= 0 {
-		limit = 100
-	}
-	args = append(args, limit)
-	rows, err := r.pool.Query(ctx, `SELECT snapshot FROM usage_facts WHERE `+strings.Join(conds, " AND ")+
-		fmt.Sprintf(" ORDER BY id LIMIT $%d", len(args)), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]*store.UsageFact, 0)
-	for rows.Next() {
-		var raw []byte
-		if err := rows.Scan(&raw); err != nil {
-			return nil, err
-		}
-		var fact store.UsageFact
-		if err := json.Unmarshal(raw, &fact); err != nil {
-			return nil, err
-		}
-		out = append(out, &fact)
-	}
-	return out, rows.Err()
+	page, err := r.ListUsageFactPage(ctx, filter)
+	return page.Items, err
 }
 
 func (r *usageRepo) ListUsageFactRevisions(ctx context.Context, factID int64) ([]*store.UsageFactRevision, error) {
@@ -229,10 +225,8 @@ func (r *usageRepo) ListUsageFactRevisions(ctx context.Context, factID int64) ([
 }
 
 func (r *usageRepo) AddPriceVersion(ctx context.Context, price *store.PriceVersion) error {
-	if price == nil || price.Currency == "" || price.InputRate == "" || price.OutputRate == "" ||
-		price.Scope != "platform" && price.Scope != "tenant" || price.Scope == "tenant" && price.Tenant == "" ||
-		price.ModelConfigRef == "" && (price.Provider == "" || price.Model == "") {
-		return fmt.Errorf("invalid model price")
+	if err := store.ValidatePriceVersion(price); err != nil {
+		return err
 	}
 	if price.CreatedBy == "" {
 		price.CreatedBy = "system"
@@ -250,28 +244,23 @@ func (r *usageRepo) AddPriceVersion(ctx context.Context, price *store.PriceVersi
 }
 
 func (r *usageRepo) ResolvePriceVersion(ctx context.Context, tenant, modelConfigRef, provider, model string, at time.Time) (*store.PriceVersion, string, error) {
-	for _, candidate := range []struct{ scope, config, method string }{
-		{"tenant", modelConfigRef, "model_config"}, {"platform", modelConfigRef, "model_config"},
-		{"tenant", "", "provider_model"}, {"platform", "", "provider_model"},
-	} {
-		if candidate.method == "model_config" && candidate.config == "" {
-			continue
-		}
+	key := store.PriceMatchKey{Tenant: tenant, ModelConfigRef: modelConfigRef, Provider: provider, Model: model, At: at}
+	for _, candidate := range store.PriceMatchCandidates(key) {
 		query := `SELECT id, scope, tenant, model_config_ref, provider, model, currency, input_rate, output_rate,
 			cached_input_rate, cache_creation_rate, effective_from, created_by, created_at FROM model_price_versions
 			WHERE scope=$1 AND effective_from<=$2`
-		args := []any{candidate.scope, at}
-		if candidate.scope == "tenant" {
+		args := []any{candidate.Scope, at}
+		if candidate.Scope == "tenant" {
 			args = append(args, tenant)
 			query += " AND tenant=$3"
 		} else {
 			query += " AND tenant IS NULL"
 		}
-		if candidate.config != "" {
-			args = append(args, candidate.config)
+		if candidate.ModelConfigRef != "" {
+			args = append(args, candidate.ModelConfigRef)
 			query += fmt.Sprintf(" AND model_config_ref=$%d", len(args))
 		} else {
-			args = append(args, provider, model)
+			args = append(args, candidate.Provider, candidate.Model)
 			query += fmt.Sprintf(" AND model_config_ref IS NULL AND provider=$%d AND model=$%d", len(args)-1, len(args))
 		}
 		query += " ORDER BY effective_from DESC, id DESC LIMIT 1"
@@ -282,9 +271,19 @@ func (r *usageRepo) ResolvePriceVersion(ctx context.Context, tenant, modelConfig
 		if err != nil {
 			return nil, "", err
 		}
-		return price, candidate.method, nil
+		return price, candidate.Method, nil
 	}
 	return nil, "", store.ErrNotFound
+}
+
+func (r *usageRepo) PriceVersionByID(ctx context.Context, id int64) (*store.PriceVersion, error) {
+	price, err := scanPriceVersion(r.pool.QueryRow(ctx, `SELECT id, scope, tenant, model_config_ref, provider, model, currency,
+		input_rate, output_rate, cached_input_rate, cache_creation_rate, effective_from, created_by, created_at
+		FROM model_price_versions WHERE id=$1`, id))
+	if err == pgx.ErrNoRows {
+		return nil, store.ErrNotFound
+	}
+	return price, err
 }
 
 func scanPriceVersion(row pgx.Row) (*store.PriceVersion, error) {
@@ -316,10 +315,16 @@ func (r *usageRepo) ListPriceVersions(ctx context.Context, tenant string) ([]*st
 	return out, rows.Err()
 }
 
-func (r *usageRepo) UsageProjectorCursor(ctx context.Context) (int64, error) {
-	var id int64
-	err := r.pool.QueryRow(ctx, `SELECT last_event_id FROM usage_projector_state WHERE singleton=TRUE`).Scan(&id)
-	return id, err
+func (r *usageRepo) UsageProjectorState(ctx context.Context) (store.UsageProjectorState, error) {
+	var state store.UsageProjectorState
+	err := r.pool.QueryRow(ctx, `SELECT last_event_id, initialized FROM usage_projector_state WHERE singleton=TRUE`).Scan(&state.LastEventID, &state.Initialized)
+	return state, err
+}
+
+func (r *usageRepo) InitializeUsageProjectorCursor(ctx context.Context, eventID int64) error {
+	_, err := r.pool.Exec(ctx, `UPDATE usage_projector_state SET last_event_id=$1, initialized=TRUE, updated_at=now()
+		WHERE singleton=TRUE AND NOT initialized`, eventID)
+	return err
 }
 
 func (r *usageRepo) UsageProjectorAsOf(ctx context.Context) (time.Time, error) {
@@ -329,7 +334,7 @@ func (r *usageRepo) UsageProjectorAsOf(ctx context.Context) (time.Time, error) {
 }
 
 func (r *usageRepo) AdvanceUsageProjectorCursor(ctx context.Context, eventID int64) error {
-	_, err := r.pool.Exec(ctx, `UPDATE usage_projector_state SET last_event_id=$1, updated_at=now()
-		WHERE singleton=TRUE AND last_event_id<$1`, eventID)
+	_, err := r.pool.Exec(ctx, `UPDATE usage_projector_state SET last_event_id=GREATEST(last_event_id,$1), initialized=TRUE, updated_at=now()
+		WHERE singleton=TRUE AND (NOT initialized OR last_event_id<$1)`, eventID)
 	return err
 }

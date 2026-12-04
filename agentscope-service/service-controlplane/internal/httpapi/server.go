@@ -52,6 +52,7 @@ import (
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/store"
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/taskauth"
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/taskplane"
+	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/usage"
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/version"
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/worksource"
 )
@@ -152,6 +153,7 @@ type Server struct {
 	accounts              AccountDirectory
 	client                client.Client
 	store                 store.Store
+	usageSvc              *usage.Service
 	prober                prober.DataPlaneProber
 	router                *gin.Engine
 	httpServer            *http.Server
@@ -242,6 +244,9 @@ func NewServer(opts ServerOptions) *Server {
 			ReadTimeout:  30 * time.Second,
 			WriteTimeout: 30 * time.Second,
 		},
+	}
+	if opts.Store != nil {
+		s.usageSvc = usage.NewService(opts.Store.Usage())
 	}
 	if s.accounts == nil && s.product != nil {
 		s.accounts = s.product
@@ -364,6 +369,16 @@ func (s *Server) SessionOps() *sessionops.Router {
 	return s.sessionOps
 }
 
+// usageService returns the usage application service. NewServer initializes it
+// from the configured store; the fallback keeps servers built from a bare
+// struct usable in tests.
+func (s *Server) usageService() *usage.Service {
+	if s.usageSvc == nil && s.store != nil {
+		s.usageSvc = usage.NewService(s.store.Usage())
+	}
+	return s.usageSvc
+}
+
 // DispatchAgentTask is the durable-outbox adapter for the single runtime
 // binding resolver owned by this server. HTTP and background delivery execute
 // the exact same Managed/External/Hosted state machine.
@@ -467,9 +482,12 @@ func (s *Server) registerRoutes() {
 			v1.GET("/usage/agents", s.usageAgents)
 			v1.GET("/usage/agents/:agentId/tree", s.usageAgentTree)
 			v1.GET("/usage/facts", s.usageFacts)
+			v1.GET("/usage/models", s.usageModels)
+			v1.GET("/usage/sessions", s.usageSessions)
+			v1.GET("/usage/invocations", s.usageInvocations)
 			v1.GET("/model-prices", s.listModelPrices)
 			v1.POST("/model-prices", s.createModelPrice)
-			v1.POST("/model-prices/:priceId/versions", s.createModelPrice)
+			v1.POST("/model-prices/reprice", s.repriceModelPrices)
 			v1.GET("/agent-instances", s.listAgentInstances)
 			v1.GET("/agent-instances/:instanceId", s.getAgentInstance)
 			v1.POST("/runtime-profiles", s.upsertRuntimeProfile)

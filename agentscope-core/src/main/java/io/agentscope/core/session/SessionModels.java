@@ -47,6 +47,14 @@ public final class SessionModels {
             return delegate.getModelName();
         }
 
+        public String getProvider() {
+            return delegate.getProvider();
+        }
+
+        public String getModelConfigRef() {
+            return delegate.getModelConfigRef();
+        }
+
         public boolean supportsNativeStructuredOutput() {
             return delegate.supportsNativeStructuredOutput();
         }
@@ -83,7 +91,8 @@ public final class SessionModels {
                                                                 messages, tools, options, delegate),
                                                         callId,
                                                         purpose,
-                                                        context.getAgentState()))
+                                                        context.getAgentState(),
+                                                        startedAt))
                                         .thenReturn(callId),
                                 id ->
                                         Flux.defer(() -> delegate.stream(messages, tools, options))
@@ -127,6 +136,9 @@ public final class SessionModels {
             payload.put("startedAt", startedAt);
             payload.put("status", status);
             payload.put("model", delegate.getModelName());
+            if (delegate.getProvider() != null) payload.put("provider", delegate.getProvider());
+            if (delegate.getModelConfigRef() != null)
+                payload.put("modelConfigRef", delegate.getModelConfigRef());
             payload.put("purpose", purpose);
             if (last != null) {
                 payload.put("usage", last.getUsage());

@@ -15,6 +15,7 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -25,12 +26,35 @@ import (
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/usage"
 )
 
+const usageMaxLimit = 1000
+
+// usageFilter parses the fixed whitelist of query parameters into a usage
+// filter. Every parameter maps to a known store field; unknown parameters are
+// ignored. Invalid cursors, limits, scopes and dates return a 400 before any
+// repository call.
 func usageFilter(c *gin.Context) (store.UsageFactFilter, bool) {
 	filter := store.UsageFactFilter{
-		Tenant: c.DefaultQuery("tenant", "default"), Namespace: c.Query("namespace"),
-		RootAgentID: c.Query("agentId"), RootSessionID: c.Query("rootSessionId"),
-		ModelConfigRef: c.Query("modelConfigRef"), Provider: c.Query("provider"), Model: c.Query("model"),
-		Granularity: c.Query("granularity"), PricingStatus: c.Query("pricingStatus"), Limit: parseLimit(c, 100),
+		Tenant:          c.DefaultQuery("tenant", "default"),
+		Namespace:       c.Query("namespace"),
+		RootAgentID:     c.Query("agentId"),
+		RootSessionID:   c.Query("rootSessionId"),
+		SessionID:       c.Query("sessionId"),
+		InvocationID:    c.Query("invocationId"),
+		ExecutionNodeID: c.Query("executionNodeId"),
+		NodeID:          c.Query("nodeId"),
+		ModelConfigRef:  c.Query("modelConfigRef"),
+		Provider:        c.Query("provider"),
+		Model:           c.Query("model"),
+		Granularity:     c.Query("granularity"),
+		PricingStatus:   c.Query("pricingStatus"),
+	}
+
+	if raw := c.Query("scope"); raw != "" {
+		if raw != store.UsageScopeDirect && raw != store.UsageScopeInclusive {
+			c.JSON(http.StatusBadRequest, ErrorResponse{Error: "scope must be direct or inclusive"})
+			return filter, false
+		}
+		filter.Scope = raw
 	}
 	if raw := c.Query("start"); raw != "" {
 		value, err := time.Parse(time.RFC3339, raw)
@@ -56,6 +80,16 @@ func usageFilter(c *gin.Context) (store.UsageFactFilter, bool) {
 		}
 		filter.AfterID = value
 	}
+	if raw := c.Query("limit"); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 1 || value > usageMaxLimit {
+			c.JSON(http.StatusBadRequest, ErrorResponse{Error: "limit must be an integer between 1 and 1000"})
+			return filter, false
+		}
+		filter.Limit = value
+	} else {
+		filter.Limit = 100
+	}
 	return filter, true
 }
 
@@ -64,7 +98,7 @@ func (s *Server) usageSummary(c *gin.Context) {
 	if !ok {
 		return
 	}
-	result, err := usage.NewQuery(s.store.Usage()).Summary(c.Request.Context(), filter)
+	result, err := s.usageService().Summary(c.Request.Context(), filter)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
 		return
@@ -77,7 +111,7 @@ func (s *Server) usageAgents(c *gin.Context) {
 	if !ok {
 		return
 	}
-	result, err := usage.NewQuery(s.store.Usage()).Agents(c.Request.Context(), filter)
+	result, err := s.usageService().Agents(c.Request.Context(), filter)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
 		return
@@ -97,12 +131,69 @@ func (s *Server) usageTimeseries(c *gin.Context) {
 	case "1m":
 		bucket = time.Minute
 	}
-	result, err := usage.NewQuery(s.store.Usage()).Timeseries(c.Request.Context(), filter, bucket)
+	result, err := s.usageService().Timeseries(c.Request.Context(), filter, bucket)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"bucket": bucket.String(), "items": result})
+}
+
+func (s *Server) usageModels(c *gin.Context) {
+	filter, ok := usageFilter(c)
+	if !ok {
+		return
+	}
+	result, err := s.usageService().Models(c.Request.Context(), filter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": result})
+}
+
+func (s *Server) usageSessions(c *gin.Context) {
+	filter, ok := usageFilter(c)
+	if !ok {
+		return
+	}
+	result, err := s.usageService().Sessions(c.Request.Context(), filter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": result})
+}
+
+func (s *Server) usageInvocations(c *gin.Context) {
+	filter, ok := usageFilter(c)
+	if !ok {
+		return
+	}
+	result, err := s.usageService().Invocations(c.Request.Context(), filter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": result})
+}
+
+func (s *Server) usageFacts(c *gin.Context) {
+	filter, ok := usageFilter(c)
+	if !ok {
+		return
+	}
+	page, err := s.usageService().FactPage(c.Request.Context(), filter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"items":       page.Items,
+		"asOf":        s.usageService().AsOf(c.Request.Context()),
+		"hasMore":     page.HasMore,
+		"nextAfterId": page.NextAfterID,
+	})
 }
 
 func (s *Server) usageAgentTree(c *gin.Context) {
@@ -111,29 +202,56 @@ func (s *Server) usageAgentTree(c *gin.Context) {
 		return
 	}
 	filter.RootAgentID = c.Param("agentId")
-	result, err := usage.NewQuery(s.store.Usage()).Facts(c.Request.Context(), filter)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"items": result, "asOf": usage.NewQuery(s.store.Usage()).AsOf(c.Request.Context())})
-}
+	ctx := c.Request.Context()
+	svc := s.usageService()
 
-func (s *Server) usageFacts(c *gin.Context) {
-	filter, ok := usageFilter(c)
-	if !ok {
-		return
-	}
-	result, err := usage.NewQuery(s.store.Usage()).Facts(c.Request.Context(), filter)
+	// The fact page uses the request filter verbatim (scope, nodeId, cursor,
+	// limit). Summaries and node groups strip the cursor so pagination never
+	// truncates an aggregate.
+	page, err := svc.FactPage(ctx, filter)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"items": result, "asOf": usage.NewQuery(s.store.Usage()).AsOf(c.Request.Context())})
+	base := filter
+	base.AfterID, base.Limit = 0, 0
+
+	direct := base
+	direct.Scope = store.UsageScopeDirect
+	directSummary, err := svc.Summary(ctx, direct)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
+	}
+	inclusive := base
+	inclusive.Scope = store.UsageScopeInclusive
+	inclusiveSummary, err := svc.Summary(ctx, inclusive)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
+	}
+	nodesFilter := base
+	if nodesFilter.Scope == "" {
+		nodesFilter.Scope = store.UsageScopeInclusive
+	}
+	nodes, err := svc.ExecutionNodes(ctx, nodesFilter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"items":            page.Items,
+		"asOf":             directSummary.AsOf,
+		"hasMore":          page.HasMore,
+		"nextAfterId":      page.NextAfterID,
+		"directSummary":    directSummary,
+		"inclusiveSummary": inclusiveSummary,
+		"nodes":            nodes,
+	})
 }
 
 func (s *Server) listModelPrices(c *gin.Context) {
-	prices, err := s.store.Usage().ListPriceVersions(c.Request.Context(), c.DefaultQuery("tenant", "default"))
+	prices, err := s.usageService().ListPriceVersions(c.Request.Context(), c.DefaultQuery("tenant", "default"))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
 		return
@@ -163,18 +281,31 @@ func (s *Server) createModelPrice(c *gin.Context) {
 	price.ID = 0
 	price.CreatedBy = c.GetString("userId")
 	price.CreatedAt = time.Now().UTC()
-	ledger := usage.NewLedger(s.store.Usage())
-	if err := ledger.AddPriceVersion(c.Request.Context(), price); err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Error: err.Error()})
-		return
-	}
 	repriceTenant := c.DefaultQuery("tenant", "default")
 	if price.Scope == "platform" {
 		repriceTenant = ""
 	}
-	if err := ledger.RepriceUnpriced(c.Request.Context(), repriceTenant); err != nil {
+	result, err := s.usageService().CreatePrice(c.Request.Context(), price, repriceTenant)
+	if err != nil {
+		if errors.Is(err, usage.ErrPriceReprice) {
+			c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		} else {
+			c.JSON(http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+		}
+		return
+	}
+	c.JSON(http.StatusCreated, result)
+}
+
+func (s *Server) repriceModelPrices(c *gin.Context) {
+	if !roleSet(c)["admin"] {
+		c.JSON(http.StatusForbidden, ErrorResponse{Error: "model price management requires admin"})
+		return
+	}
+	// Empty tenant reprices all tenants (matching platform price creation); ?tenant=<id> restricts to one tenant.
+	if err := s.usageService().RepriceUnpriced(c.Request.Context(), c.DefaultQuery("tenant", "")); err != nil {
 		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
 		return
 	}
-	c.JSON(http.StatusCreated, price)
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }

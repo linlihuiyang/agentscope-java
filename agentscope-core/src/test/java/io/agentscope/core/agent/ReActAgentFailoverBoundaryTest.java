@@ -22,7 +22,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.test.MockModel;
 import io.agentscope.core.agent.test.TestUtils;
+import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.middleware.MiddlewareBase;
+import io.agentscope.core.middleware.ModelCallInput;
+import io.agentscope.core.model.AttributedModel;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
@@ -30,6 +34,7 @@ import io.agentscope.core.model.ToolSchema;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -78,6 +83,71 @@ class ReActAgentFailoverBoundaryTest {
         assertEquals("fallback response", TestUtils.extractTextContent(response));
         assertEquals(1, fallback.getCallCount());
         assertEquals(List.of(failure), observed);
+    }
+
+    @Test
+    void middlewareSeesActiveModelMetadataAcrossFailover() {
+        Model primary =
+                new AttributedModel(
+                        new Model() {
+                            @Override
+                            public Flux<ChatResponse> stream(
+                                    List<Msg> messages,
+                                    List<ToolSchema> tools,
+                                    GenerateOptions options) {
+                                return Flux.error(new IllegalStateException("primary unavailable"));
+                            }
+
+                            @Override
+                            public String getModelName() {
+                                return "primary";
+                            }
+                        },
+                        "primary-provider",
+                        "default/primary");
+        Model fallback =
+                new AttributedModel(
+                        new MockModel("fallback response"),
+                        "fallback-provider",
+                        "default/fallback");
+        List<String> observedMetadata = new ArrayList<>();
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("failover-metadata")
+                        .model(primary)
+                        .fallbackModel(fallback)
+                        .middleware(
+                                new MiddlewareBase() {
+                                    @Override
+                                    public Flux<AgentEvent> onModelCall(
+                                            Agent agent,
+                                            RuntimeContext context,
+                                            ModelCallInput input,
+                                            Function<ModelCallInput, Flux<AgentEvent>> next) {
+                                        observedMetadata.add(metadata(input.model()));
+                                        return next.apply(input)
+                                                .doOnComplete(
+                                                        () ->
+                                                                observedMetadata.add(
+                                                                        metadata(input.model())));
+                                    }
+
+                                    private String metadata(Model model) {
+                                        return model.getProvider()
+                                                + "|"
+                                                + model.getModelConfigRef();
+                                    }
+                                })
+                        .build();
+
+        Msg response =
+                agent.call(TestUtils.createUserMessage("user", "hello"))
+                        .block(Duration.ofSeconds(5));
+
+        assertEquals("fallback response", TestUtils.extractTextContent(response));
+        assertEquals(
+                List.of("primary-provider|default/primary", "fallback-provider|default/fallback"),
+                observedMetadata);
     }
 
     @Test

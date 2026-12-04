@@ -39,6 +39,7 @@ public record AgentVersionSnapshot(
         String description,
         String system,
         String model,
+        String modelConfigRef,
         Integer maxIters,
         List<AgentToolset> tools,
         List<McpServerSpec> mcpServers,
@@ -50,4 +51,42 @@ public record AgentVersionSnapshot(
         Boolean groupChatRequireMention,
         List<SkillRepositoryConfigEntry> skillRepositories,
         String sandboxMode,
-        String sandboxScope) {}
+        String sandboxScope) {
+
+    public AgentVersionSnapshot(
+            String name,
+            String description,
+            String system,
+            String model,
+            Integer maxIters,
+            List<AgentToolset> tools,
+            List<McpServerSpec> mcpServers,
+            List<SkillRef> skills,
+            MultiagentSpec multiagent,
+            String identityName,
+            String identityEmoji,
+            List<String> groupChatMentionPatterns,
+            Boolean groupChatRequireMention,
+            List<SkillRepositoryConfigEntry> skillRepositories,
+            String sandboxMode,
+            String sandboxScope) {
+        this(
+                name,
+                description,
+                system,
+                model,
+                null,
+                maxIters,
+                tools,
+                mcpServers,
+                skills,
+                multiagent,
+                identityName,
+                identityEmoji,
+                groupChatMentionPatterns,
+                groupChatRequireMention,
+                skillRepositories,
+                sandboxMode,
+                sandboxScope);
+    }
+}

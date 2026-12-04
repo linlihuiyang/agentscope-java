@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/store"
@@ -34,9 +35,29 @@ type eventRepo struct {
 
 const sessionEventNotifyChannel = "controlplane_session_events"
 
+type advisoryExec interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func lockUsageProjector(ctx context.Context, conn advisoryExec) error {
+	_, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, advisorySessionKey(store.UsageProjectorSessionLockKey))
+	if err != nil {
+		return fmt.Errorf("postgres events lock usage projector: %w", err)
+	}
+	return nil
+}
+
 func (r *eventRepo) Append(ctx context.Context, event *store.SessionEvent) error {
 	if event.OccurredAt.IsZero() {
 		event.OccurredAt = time.Now().UTC()
+	}
+	lockConn, err := pgx.ConnectConfig(ctx, r.pool.Config().ConnConfig.Copy())
+	if err != nil {
+		return fmt.Errorf("postgres events lock usage projector: %w", err)
+	}
+	defer lockConn.Close(context.Background())
+	if err := lockUsageProjector(ctx, lockConn); err != nil {
+		return err
 	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {

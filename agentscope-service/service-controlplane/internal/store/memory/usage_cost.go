@@ -18,7 +18,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/store"
@@ -100,30 +102,88 @@ func (r *usageRepo) UsageFactByKey(_ context.Context, tenant, source, externalFa
 	return cloneUsageFact(fact), nil
 }
 
-func (r *usageRepo) ListUsageFacts(_ context.Context, filter store.UsageFactFilter) ([]*store.UsageFact, error) {
+func (r *usageRepo) ListUsageFacts(ctx context.Context, filter store.UsageFactFilter) ([]*store.UsageFact, error) {
+	page, err := r.ListUsageFactPage(ctx, filter)
+	return page.Items, err
+}
+
+func (r *usageRepo) ListUsageFactPage(_ context.Context, filter store.UsageFactFilter) (store.UsageFactPage, error) {
+	if err := store.ValidateUsageScope(filter.Scope); err != nil {
+		return store.UsageFactPage{}, err
+	}
 	r.s.mu.RLock()
 	defer r.s.mu.RUnlock()
+	matched := r.filteredUsageFacts(filter)
 	out := make([]*store.UsageFact, 0)
-	for _, fact := range r.s.usageFacts {
-		if !usageMatches(fact, filter) || fact.ID <= filter.AfterID {
-			continue
+	for _, fact := range matched {
+		if fact.ID > filter.AfterID {
+			out = append(out, cloneUsageFact(fact))
 		}
-		out = append(out, cloneUsageFact(fact))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	limit := filter.Limit
 	if limit <= 0 {
 		limit = 100
 	}
-	if len(out) > limit {
+	page := store.UsageFactPage{HasMore: len(out) > limit}
+	if page.HasMore {
 		out = out[:limit]
+		page.NextAfterID = out[len(out)-1].ID
 	}
-	return out, nil
+	page.Items = out
+	return page, nil
+}
+
+func (r *usageRepo) filteredUsageFacts(filter store.UsageFactFilter) []*store.UsageFact {
+	descendants := usageDescendants(r.s.usageFacts, filter)
+	out := make([]*store.UsageFact, 0)
+	for _, fact := range r.s.usageFacts {
+		if !usageMatches(fact, filter) {
+			continue
+		}
+		if filter.NodeID != "" {
+			if filter.Scope == store.UsageScopeDirect {
+				if fact.ExecutionNodeID != filter.NodeID {
+					continue
+				}
+			} else if !descendants[fact.ExecutionNodeID] {
+				continue
+			}
+		} else if filter.Scope == store.UsageScopeDirect && filter.ExecutionNodeID == "" &&
+			(fact.ExecutionNodeID == "" || fact.RootSessionID == "" || fact.ExecutionNodeID != fact.RootSessionID) {
+			continue
+		}
+		out = append(out, fact)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func usageDescendants(facts map[string]*store.UsageFact, filter store.UsageFactFilter) map[string]bool {
+	descendants := map[string]bool{filter.NodeID: true}
+	if filter.NodeID == "" || filter.Scope == store.UsageScopeDirect {
+		return descendants
+	}
+	changed := true
+	for changed {
+		changed = false
+		for _, fact := range facts {
+			if filter.Tenant != "" && fact.Tenant != filter.Tenant || filter.Namespace != "" && fact.Namespace != filter.Namespace ||
+				filter.RootAgentID != "" && fact.RootAgentID != filter.RootAgentID || filter.RootSessionID != "" && fact.RootSessionID != filter.RootSessionID {
+				continue
+			}
+			if descendants[fact.ParentExecutionNodeID] && fact.ExecutionNodeID != "" && !descendants[fact.ExecutionNodeID] {
+				descendants[fact.ExecutionNodeID] = true
+				changed = true
+			}
+		}
+	}
+	return descendants
 }
 
 func usageMatches(fact *store.UsageFact, f store.UsageFactFilter) bool {
 	if f.Tenant != "" && fact.Tenant != f.Tenant || f.Namespace != "" && fact.Namespace != f.Namespace ||
 		f.RootAgentID != "" && fact.RootAgentID != f.RootAgentID || f.RootSessionID != "" && fact.RootSessionID != f.RootSessionID ||
+		f.SessionID != "" && fact.SessionID != f.SessionID || f.InvocationID != "" && fact.InvocationID != f.InvocationID ||
 		f.ExecutionNodeID != "" && fact.ExecutionNodeID != f.ExecutionNodeID || f.ModelConfigRef != "" && fact.ModelConfigRef != f.ModelConfigRef ||
 		f.Provider != "" && fact.Provider != f.Provider || f.Model != "" && fact.Model != f.Model ||
 		f.Granularity != "" && fact.Granularity != f.Granularity || f.PricingStatus != "" && fact.PricingStatus != f.PricingStatus {
@@ -133,6 +193,178 @@ func usageMatches(fact *store.UsageFact, f store.UsageFactFilter) bool {
 		return false
 	}
 	return true
+}
+
+func (r *usageRepo) SummarizeUsage(_ context.Context, filter store.UsageFactFilter) (store.UsageSummary, error) {
+	if err := store.ValidateUsageScope(filter.Scope); err != nil {
+		return store.UsageSummary{}, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+	return summarizeUsageFacts(r.filteredUsageFacts(filter)), nil
+}
+
+func (r *usageRepo) AggregateUsage(_ context.Context, filter store.UsageFactFilter, group store.UsageGroup) ([]store.UsageAggregate, error) {
+	if err := store.ValidateUsageScope(filter.Scope); err != nil {
+		return nil, err
+	}
+	if group != store.UsageGroupAgent && group != store.UsageGroupModel && group != store.UsageGroupSession &&
+		group != store.UsageGroupInvocation && group != store.UsageGroupExecutionNode {
+		return nil, fmt.Errorf("unsupported usage group %q", group)
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+	groups := map[string][]*store.UsageFact{}
+	fields := map[string]store.UsageAggregate{}
+	for _, fact := range r.filteredUsageFacts(filter) {
+		aggregate := memoryUsageGroup(fact, group)
+		identity := aggregate.Key + "\x00" + aggregate.ModelConfigRef + "\x00" + aggregate.Provider + "\x00" + aggregate.Model
+		groups[identity] = append(groups[identity], fact)
+		current := fields[identity]
+		// Match the PostgreSQL group name rule for Agent aggregates:
+		// COALESCE(MAX(NULLIF(snapshot->>'rootAgentName','')),''). The display
+		// name is the lexicographically greatest non-empty name in the group,
+		// not the first one encountered.
+		if group == store.UsageGroupAgent && aggregate.Name != "" && aggregate.Name > current.Name {
+			current.Name = aggregate.Name
+		}
+		current.Group, current.Key = group, aggregate.Key
+		current.ModelConfigRef, current.Provider, current.Model = aggregate.ModelConfigRef, aggregate.Provider, aggregate.Model
+		fields[identity] = current
+	}
+	out := make([]store.UsageAggregate, 0, len(groups))
+	for identity, facts := range groups {
+		aggregate := fields[identity]
+		aggregate.Summary = summarizeUsageFacts(facts)
+		out = append(out, aggregate)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Summary.TotalTokens != out[j].Summary.TotalTokens {
+			return out[i].Summary.TotalTokens > out[j].Summary.TotalTokens
+		}
+		if out[i].Key != out[j].Key {
+			return out[i].Key < out[j].Key
+		}
+		if out[i].ModelConfigRef != out[j].ModelConfigRef {
+			return out[i].ModelConfigRef < out[j].ModelConfigRef
+		}
+		if out[i].Provider != out[j].Provider {
+			return out[i].Provider < out[j].Provider
+		}
+		return out[i].Model < out[j].Model
+	})
+	return out, nil
+}
+
+func (r *usageRepo) AggregateUsageTimeseries(_ context.Context, filter store.UsageFactFilter, bucket time.Duration) ([]store.UsageBucket, error) {
+	if err := store.ValidateUsageScope(filter.Scope); err != nil {
+		return nil, err
+	}
+	if bucket <= 0 {
+		bucket = time.Hour
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+	groups := map[time.Time][]*store.UsageFact{}
+	for _, fact := range r.filteredUsageFacts(filter) {
+		key := fact.StartedAt.UTC().Truncate(bucket)
+		groups[key] = append(groups[key], fact)
+	}
+	out := make([]store.UsageBucket, 0, len(groups))
+	for start, facts := range groups {
+		out = append(out, store.UsageBucket{BucketStart: start, Summary: summarizeUsageFacts(facts)})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].BucketStart.Before(out[j].BucketStart) })
+	return out, nil
+}
+
+func memoryUsageGroup(fact *store.UsageFact, group store.UsageGroup) store.UsageAggregate {
+	aggregate := store.UsageAggregate{Group: group}
+	switch group {
+	case store.UsageGroupAgent:
+		aggregate.Key, aggregate.Name = fact.RootAgentID, fact.RootAgentName
+		if aggregate.Key == "" {
+			aggregate.Key = "unattributed"
+		}
+	case store.UsageGroupModel:
+		aggregate.Key, aggregate.ModelConfigRef = fact.ModelConfigRef, fact.ModelConfigRef
+		aggregate.Provider, aggregate.Model = fact.Provider, fact.Model
+		if aggregate.Key == "" {
+			aggregate.Key = fact.Provider + ":" + fact.Model
+		}
+	case store.UsageGroupSession:
+		aggregate.Key = fact.SessionID
+	case store.UsageGroupInvocation:
+		aggregate.Key = fact.InvocationID
+	case store.UsageGroupExecutionNode:
+		aggregate.Key = fact.ExecutionNodeID
+	}
+	return aggregate
+}
+
+func summarizeUsageFacts(facts []*store.UsageFact) store.UsageSummary {
+	result := store.UsageSummary{Costs: map[string]string{}}
+	costs := map[string]*big.Rat{}
+	for _, fact := range facts {
+		if fact.InputTokens != nil {
+			result.InputTokens += *fact.InputTokens
+		}
+		if fact.OutputTokens != nil {
+			result.OutputTokens += *fact.OutputTokens
+		}
+		if fact.Granularity == store.UsageGranularityModelCall {
+			result.ModelCalls++
+			if usageModelCallFinished(fact) {
+				result.FinishedCalls++
+				if fact.PricingStatus == "priced" {
+					result.PricedCalls++
+				}
+			} else {
+				result.RunningCalls++
+			}
+		}
+		switch fact.PricingStatus {
+		case "partial":
+			result.PartialCalls++
+		case "unpriced":
+			result.UnpricedCalls++
+		case "usage_unavailable":
+			result.UsageUnavailableCalls++
+		case "usage_invalid":
+			result.UsageInvalidCalls++
+		}
+		if fact.PricingStatus == "priced" && fact.EstimatedCost != "" && fact.Currency != "" {
+			amount, ok := new(big.Rat).SetString(fact.EstimatedCost)
+			if ok {
+				if costs[fact.Currency] == nil {
+					costs[fact.Currency] = new(big.Rat)
+				}
+				costs[fact.Currency].Add(costs[fact.Currency], amount)
+			}
+		}
+	}
+	result.TotalTokens = result.InputTokens + result.OutputTokens
+	if result.FinishedCalls > 0 {
+		result.CoverageAvailable = true
+		result.CostCoverage = float64(result.PricedCalls) / float64(result.FinishedCalls)
+	}
+	for currency, amount := range costs {
+		result.Costs[currency] = usageDecimal(amount)
+	}
+	return result
+}
+
+func usageModelCallFinished(fact *store.UsageFact) bool {
+	return fact.EndedAt != nil || fact.CallStatus == "completed" || fact.CallStatus == "failed" || fact.CallStatus == "cancelled"
+}
+
+func usageDecimal(value *big.Rat) string {
+	text := value.FloatString(12)
+	text = strings.TrimRight(strings.TrimRight(text, "0"), ".")
+	if text == "" || text == "-0" {
+		return "0"
+	}
+	return text
 }
 
 func (r *usageRepo) ListUsageFactRevisions(_ context.Context, factID int64) ([]*store.UsageFactRevision, error) {
@@ -145,10 +377,8 @@ func (r *usageRepo) ListUsageFactRevisions(_ context.Context, factID int64) ([]*
 }
 
 func (r *usageRepo) AddPriceVersion(_ context.Context, price *store.PriceVersion) error {
-	if price == nil || price.Currency == "" || price.InputRate == "" || price.OutputRate == "" ||
-		price.Scope != "platform" && price.Scope != "tenant" || price.Scope == "tenant" && price.Tenant == "" ||
-		price.ModelConfigRef == "" && (price.Provider == "" || price.Model == "") {
-		return fmt.Errorf("invalid model price")
+	if err := store.ValidatePriceVersion(price); err != nil {
+		return err
 	}
 	r.s.mu.Lock()
 	defer r.s.mu.Unlock()
@@ -168,40 +398,20 @@ func (r *usageRepo) AddPriceVersion(_ context.Context, price *store.PriceVersion
 func (r *usageRepo) ResolvePriceVersion(_ context.Context, tenant, modelConfigRef, provider, model string, at time.Time) (*store.PriceVersion, string, error) {
 	r.s.mu.RLock()
 	defer r.s.mu.RUnlock()
-	for _, candidate := range []struct {
-		scope, config, method string
-	}{
-		{"tenant", modelConfigRef, "model_config"},
-		{"platform", modelConfigRef, "model_config"},
-		{"tenant", "", "provider_model"},
-		{"platform", "", "provider_model"},
-	} {
-		if candidate.method == "model_config" && candidate.config == "" {
-			continue
-		}
-		var matched *store.PriceVersion
-		for _, price := range r.s.priceVersions {
-			if price.Scope != candidate.scope || candidate.scope == "tenant" && price.Tenant != tenant || price.EffectiveFrom.After(at) {
-				continue
-			}
-			if candidate.config != "" {
-				if price.ModelConfigRef != candidate.config {
-					continue
-				}
-			} else if price.ModelConfigRef != "" || price.Provider != provider || price.Model != model {
-				continue
-			}
-			if matched == nil || price.EffectiveFrom.After(matched.EffectiveFrom) ||
-				price.EffectiveFrom.Equal(matched.EffectiveFrom) && price.ID > matched.ID {
-				matched = price
-			}
-		}
-		if matched != nil {
-			copy := *matched
-			return &copy, candidate.method, nil
+	key := store.PriceMatchKey{Tenant: tenant, ModelConfigRef: modelConfigRef, Provider: provider, Model: model, At: at}
+	return store.SelectPriceVersion(key, r.s.priceVersions)
+}
+
+func (r *usageRepo) PriceVersionByID(_ context.Context, id int64) (*store.PriceVersion, error) {
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+	for _, price := range r.s.priceVersions {
+		if price.ID == id {
+			copy := *price
+			return &copy, nil
 		}
 	}
-	return nil, "", store.ErrNotFound
+	return nil, store.ErrNotFound
 }
 
 func (r *usageRepo) ListPriceVersions(_ context.Context, tenant string) ([]*store.PriceVersion, error) {
@@ -218,10 +428,21 @@ func (r *usageRepo) ListPriceVersions(_ context.Context, tenant string) ([]*stor
 	return out, nil
 }
 
-func (r *usageRepo) UsageProjectorCursor(_ context.Context) (int64, error) {
+func (r *usageRepo) UsageProjectorState(_ context.Context) (store.UsageProjectorState, error) {
 	r.s.mu.RLock()
 	defer r.s.mu.RUnlock()
-	return r.s.usageCursor, nil
+	return store.UsageProjectorState{LastEventID: r.s.usageCursor, Initialized: r.s.usageInit}, nil
+}
+
+func (r *usageRepo) InitializeUsageProjectorCursor(_ context.Context, eventID int64) error {
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	if !r.s.usageInit {
+		r.s.usageCursor = eventID
+		r.s.usageInit = true
+		r.s.usageAsOf = time.Now().UTC()
+	}
+	return nil
 }
 
 func (r *usageRepo) UsageProjectorAsOf(_ context.Context) (time.Time, error) {
@@ -233,8 +454,11 @@ func (r *usageRepo) UsageProjectorAsOf(_ context.Context) (time.Time, error) {
 func (r *usageRepo) AdvanceUsageProjectorCursor(_ context.Context, eventID int64) error {
 	r.s.mu.Lock()
 	defer r.s.mu.Unlock()
-	if eventID > r.s.usageCursor {
-		r.s.usageCursor = eventID
+	if !r.s.usageInit || eventID > r.s.usageCursor {
+		if eventID > r.s.usageCursor {
+			r.s.usageCursor = eventID
+		}
+		r.s.usageInit = true
 		r.s.usageAsOf = time.Now().UTC()
 	}
 	return nil

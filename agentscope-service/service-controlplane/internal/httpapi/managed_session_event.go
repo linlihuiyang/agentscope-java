@@ -194,7 +194,7 @@ func managedReportToSessionEvent(report *managedSessionEventReport) *store.Sessi
 			metadata[key] = value
 		}
 	}
-	for _, key := range []string{"message_id", "final_output", "tool_results", "approvalId", "decisionVersion", "source", "status", "state", "endpointInvocationId", "endpointTurnId", "truncated", "originalSize", "usage", "error", "model_call_id", "model", "started_at", "ended_at", "session_id", "root_session_id", "execution_node_id", "parent_execution_node_id", "agent_definition_ref", "agent_definition_version", "model_config_ref", "scope"} {
+	for _, key := range []string{"message_id", "final_output", "tool_results", "approvalId", "decisionVersion", "source", "status", "state", "endpointInvocationId", "endpointTurnId", "truncated", "originalSize", "usage", "error", "model_call_id", "model", "provider", "run_id", "started_at", "ended_at", "session_id", "root_session_id", "execution_node_id", "parent_execution_node_id", "agent_definition_ref", "agent_definition_version", "model_config_ref", "scope"} {
 		if value, ok := payload[key]; ok && value != nil {
 			metadata[key] = value
 		}

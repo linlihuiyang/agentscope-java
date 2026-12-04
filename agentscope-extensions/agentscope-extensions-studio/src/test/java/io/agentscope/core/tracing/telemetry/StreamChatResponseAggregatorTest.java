@@ -88,6 +88,37 @@ class StreamChatResponseAggregatorTest {
     }
 
     @Test
+    @DisplayName("Legacy usage contributes base reported fields")
+    void testLegacyUsageContributesBaseReportedFields() {
+        StreamChatResponseAggregator agg = StreamChatResponseAggregator.create();
+        agg.append(
+                ChatResponse.builder()
+                        .usage(
+                                ChatUsage.builder()
+                                        .inputTokens(100)
+                                        .outputTokens(50)
+                                        .time(1)
+                                        .build())
+                        .build());
+
+        assertEquals(
+                Set.of(ChatUsage.INPUT_TOKENS, ChatUsage.OUTPUT_TOKENS, ChatUsage.TIME),
+                agg.getResponse().getUsage().getReportedFields());
+    }
+
+    @Test
+    @DisplayName("Explicit empty usage contributes no reported fields")
+    void testExplicitEmptyUsageContributesNoReportedFields() {
+        StreamChatResponseAggregator agg = StreamChatResponseAggregator.create();
+        agg.append(
+                ChatResponse.builder()
+                        .usage(ChatUsage.builder().reportedFields(Set.of()).build())
+                        .build());
+
+        assertEquals(Set.of(), agg.getResponse().getUsage().getReportedFields());
+    }
+
+    @Test
     @DisplayName("Reasoning and cached usage should take max, not sum")
     void testDetailedUsageTakesMax() {
         StreamChatResponseAggregator agg = StreamChatResponseAggregator.create();

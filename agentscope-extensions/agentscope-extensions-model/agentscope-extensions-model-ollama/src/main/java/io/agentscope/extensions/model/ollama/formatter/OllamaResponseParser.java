@@ -104,10 +104,11 @@ public class OllamaResponseParser {
         // Ollama durations are in nanoseconds, convert to seconds
         double time = response.getTotalDuration() != null ? response.getTotalDuration() / 1e9 : 0.0;
         Set<String> reportedFields = new HashSet<>();
-        if (response.getPromptEvalCount() != null) reportedFields.add("inputTokens");
-        if (response.getEvalCount() != null) reportedFields.add("outputTokens");
-        if (response.getPromptEvalCachedCount() != null) reportedFields.add("cachedTokens");
-        if (response.getTotalDuration() != null) reportedFields.add("time");
+        if (response.getPromptEvalCount() != null) reportedFields.add(ChatUsage.INPUT_TOKENS);
+        if (response.getEvalCount() != null) reportedFields.add(ChatUsage.OUTPUT_TOKENS);
+        if (response.getPromptEvalCachedCount() != null)
+            reportedFields.add(ChatUsage.CACHED_TOKENS);
+        if (response.getTotalDuration() != null) reportedFields.add(ChatUsage.TIME);
 
         ChatUsage usage =
                 ChatUsage.builder()

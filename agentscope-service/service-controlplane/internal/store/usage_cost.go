@@ -17,13 +17,15 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
 const (
-	UsageGranularityModelCall = "model_call"
-	UsageGranularityAttempt   = "attempt"
-	UsageGranularitySession   = "session"
+	UsageProjectorSessionLockKey = "usage-projector"
+	UsageGranularityModelCall    = "model_call"
+	UsageGranularityAttempt      = "attempt"
+	UsageGranularitySession      = "session"
 )
 
 // UsageFact is the current revision of one reported model-call or aggregate usage.
@@ -58,7 +60,8 @@ type UsageFact struct {
 	CacheCreationTokens    *int64          `json:"cacheCreationTokens,omitempty"`
 	ReasoningTokens        *int64          `json:"reasoningTokens,omitempty"`
 	ToolUsePromptTokens    *int64          `json:"toolUsePromptTokens,omitempty"`
-	ReportedFields         []string        `json:"reportedFields,omitempty"`
+	UsageProvided          bool            `json:"-"`
+	ReportedFields         []string        `json:"reportedFields"`
 	CallStatus             string          `json:"callStatus,omitempty"`
 	UsageStatus            string          `json:"usageStatus"`
 	PricingStatus          string          `json:"pricingStatus"`
@@ -71,6 +74,11 @@ type UsageFact struct {
 	SourceEventID          string          `json:"sourceEventId,omitempty"`
 	InvalidReason          string          `json:"invalidReason,omitempty"`
 	UpdatedAt              time.Time       `json:"updatedAt"`
+}
+
+type UsageProjectorState struct {
+	LastEventID int64
+	Initialized bool
 }
 
 type UsageFactRevision struct {
@@ -100,12 +108,39 @@ type PriceVersion struct {
 	CreatedAt         time.Time `json:"createdAt"`
 }
 
+const (
+	UsageScopeDirect    = "direct"
+	UsageScopeInclusive = "inclusive"
+)
+
+// ValidateUsageScope checks an optional usage scope filter value.
+func ValidateUsageScope(scope string) error {
+	if scope != "" && scope != UsageScopeDirect && scope != UsageScopeInclusive {
+		return fmt.Errorf("invalid usage scope %q", scope)
+	}
+	return nil
+}
+
+type UsageGroup string
+
+const (
+	UsageGroupAgent         UsageGroup = "agent"
+	UsageGroupModel         UsageGroup = "model"
+	UsageGroupSession       UsageGroup = "session"
+	UsageGroupInvocation    UsageGroup = "invocation"
+	UsageGroupExecutionNode UsageGroup = "executionNode"
+)
+
 type UsageFactFilter struct {
 	Tenant          string
 	Namespace       string
 	RootAgentID     string
 	RootSessionID   string
+	SessionID       string
+	InvocationID    string
 	ExecutionNodeID string
+	NodeID          string
+	Scope           string
 	ModelConfigRef  string
 	Provider        string
 	Model           string
@@ -117,15 +152,60 @@ type UsageFactFilter struct {
 	Limit           int
 }
 
+type UsageSummary struct {
+	AsOf                  time.Time         `json:"asOf"`
+	InputTokens           int64             `json:"inputTokens"`
+	OutputTokens          int64             `json:"outputTokens"`
+	TotalTokens           int64             `json:"totalTokens"`
+	Costs                 map[string]string `json:"costs"`
+	ModelCalls            int64             `json:"modelCalls"`
+	FinishedCalls         int64             `json:"finishedCalls"`
+	RunningCalls          int64             `json:"runningCalls"`
+	PricedCalls           int64             `json:"pricedCalls"`
+	PartialCalls          int64             `json:"partialCalls"`
+	UnpricedCalls         int64             `json:"unpricedCalls"`
+	UsageUnavailableCalls int64             `json:"usageUnavailableCalls"`
+	UsageInvalidCalls     int64             `json:"usageInvalidCalls"`
+	CostCoverage          float64           `json:"costCoverage"`
+	CoverageAvailable     bool              `json:"coverageAvailable"`
+}
+
+type UsageAggregate struct {
+	Group          UsageGroup   `json:"-"`
+	Key            string       `json:"key"`
+	Name           string       `json:"name,omitempty"`
+	ModelConfigRef string       `json:"modelConfigRef,omitempty"`
+	Provider       string       `json:"provider,omitempty"`
+	Model          string       `json:"model,omitempty"`
+	Summary        UsageSummary `json:"summary"`
+}
+
+type UsageBucket struct {
+	BucketStart time.Time    `json:"bucketStart"`
+	Summary     UsageSummary `json:"summary"`
+}
+
+type UsageFactPage struct {
+	Items       []*UsageFact `json:"items"`
+	HasMore     bool         `json:"hasMore"`
+	NextAfterID int64        `json:"nextAfterId"`
+}
+
 type UsageRepository interface {
 	RecordUsageFact(ctx context.Context, fact *UsageFact) error
 	UsageFactByKey(ctx context.Context, tenant, source, externalFactID string) (*UsageFact, error)
 	ListUsageFacts(ctx context.Context, filter UsageFactFilter) ([]*UsageFact, error)
+	ListUsageFactPage(ctx context.Context, filter UsageFactFilter) (UsageFactPage, error)
+	SummarizeUsage(ctx context.Context, filter UsageFactFilter) (UsageSummary, error)
+	AggregateUsage(ctx context.Context, filter UsageFactFilter, group UsageGroup) ([]UsageAggregate, error)
+	AggregateUsageTimeseries(ctx context.Context, filter UsageFactFilter, bucket time.Duration) ([]UsageBucket, error)
 	ListUsageFactRevisions(ctx context.Context, factID int64) ([]*UsageFactRevision, error)
 	AddPriceVersion(ctx context.Context, price *PriceVersion) error
 	ResolvePriceVersion(ctx context.Context, tenant, modelConfigRef, provider, model string, at time.Time) (*PriceVersion, string, error)
+	PriceVersionByID(ctx context.Context, id int64) (*PriceVersion, error)
 	ListPriceVersions(ctx context.Context, tenant string) ([]*PriceVersion, error)
-	UsageProjectorCursor(ctx context.Context) (int64, error)
+	UsageProjectorState(ctx context.Context) (UsageProjectorState, error)
+	InitializeUsageProjectorCursor(ctx context.Context, eventID int64) error
 	UsageProjectorAsOf(ctx context.Context) (time.Time, error)
 	AdvanceUsageProjectorCursor(ctx context.Context, eventID int64) error
 }

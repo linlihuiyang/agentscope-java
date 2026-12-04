@@ -151,17 +151,17 @@ public class GeminiResponseParser {
                 Set<String> reportedFields = new HashSet<>();
                 if (metadata.promptTokenCount().isPresent()
                         || metadata.toolUsePromptTokenCount().isPresent())
-                    reportedFields.add("inputTokens");
+                    reportedFields.add(ChatUsage.INPUT_TOKENS);
                 if (metadata.candidatesTokenCount().isPresent()
                         || metadata.thoughtsTokenCount().isPresent())
-                    reportedFields.add("outputTokens");
+                    reportedFields.add(ChatUsage.OUTPUT_TOKENS);
                 if (metadata.cachedContentTokenCount().isPresent())
-                    reportedFields.add("cachedTokens");
+                    reportedFields.add(ChatUsage.CACHED_TOKENS);
                 if (metadata.toolUsePromptTokenCount().isPresent())
-                    reportedFields.add("toolUsePromptTokens");
+                    reportedFields.add(ChatUsage.TOOL_USE_PROMPT_TOKENS);
                 if (metadata.thoughtsTokenCount().isPresent())
-                    reportedFields.add("reasoningTokens");
-                reportedFields.add("time");
+                    reportedFields.add(ChatUsage.REASONING_TOKENS);
+                reportedFields.add(ChatUsage.TIME);
 
                 usage =
                         ChatUsage.builder()

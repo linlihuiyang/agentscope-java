@@ -155,6 +155,9 @@ public final class ModelRegistry {
                                 + provider.providerId()
                                 + " returned null for: "
                                 + trimmed);
+                created =
+                        new AttributedModel(
+                                created, provider.providerId(), created.getModelConfigRef());
             }
             if (cacheKey != null) {
                 resolvedCache.put(cacheKey, created);

@@ -15,6 +15,7 @@
 package usage
 
 import (
+	"math"
 	"testing"
 
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/store"
@@ -83,6 +84,159 @@ func TestCalculateRejectsInvalidTokenBreakdown(t *testing.T) {
 	fact.CachedTokens = token(2_000_000)
 	result, err := Calculate(fact, store.PriceVersion{InputRate: "1", OutputRate: "2", Currency: "USD"})
 	if err == nil || result.Status != PricingUsageInvalid {
+		t.Fatalf("unexpected result: %+v, err=%v", result, err)
+	}
+}
+
+func TestCalculateRejectsKnownInvalidSubsetsBeforePartial(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*store.UsageFact)
+	}{
+		{
+			name: "cached exceeds input when output is missing",
+			mutate: func(fact *store.UsageFact) {
+				fact.InputTokens = token(10)
+				fact.OutputTokens = nil
+				fact.CachedTokens = token(11)
+				fact.ReportedFields = []string{"inputTokens", "cachedTokens", "cacheCreationTokens"}
+			},
+		},
+		{
+			name: "cached exceeds input when cache creation is unreported",
+			mutate: func(fact *store.UsageFact) {
+				fact.InputTokens = token(10)
+				fact.CachedTokens = token(11)
+				fact.ReportedFields = []string{"inputTokens", "outputTokens", "cachedTokens"}
+			},
+		},
+		{
+			name: "cached exceeds input when cache creation is missing",
+			mutate: func(fact *store.UsageFact) {
+				fact.InputTokens = token(10)
+				fact.CachedTokens = token(11)
+				fact.CacheCreationTokens = nil
+				fact.ReportedFields = []string{"inputTokens", "outputTokens", "cachedTokens"}
+			},
+		},
+		{
+			name: "cache creation exceeds input when output is missing",
+			mutate: func(fact *store.UsageFact) {
+				fact.InputTokens = token(10)
+				fact.OutputTokens = nil
+				fact.CacheCreationTokens = token(11)
+				fact.ReportedFields = []string{"inputTokens", "cachedTokens", "cacheCreationTokens"}
+			},
+		},
+		{
+			name: "cache creation exceeds input when unreported",
+			mutate: func(fact *store.UsageFact) {
+				fact.InputTokens = token(10)
+				fact.CacheCreationTokens = token(11)
+				fact.ReportedFields = []string{"inputTokens", "outputTokens", "cachedTokens"}
+			},
+		},
+		{
+			name: "combined cache tokens exceed input when output is missing",
+			mutate: func(fact *store.UsageFact) {
+				fact.InputTokens = token(10)
+				fact.OutputTokens = nil
+				fact.CachedTokens = token(6)
+				fact.CacheCreationTokens = token(5)
+				fact.ReportedFields = []string{"inputTokens", "cachedTokens", "cacheCreationTokens"}
+			},
+		},
+		{
+			name: "reasoning exceeds output when cache creation is missing",
+			mutate: func(fact *store.UsageFact) {
+				fact.OutputTokens = token(10)
+				fact.ReasoningTokens = token(11)
+				fact.CacheCreationTokens = nil
+				fact.ReportedFields = []string{"inputTokens", "outputTokens", "cachedTokens"}
+			},
+		},
+		{
+			name: "tool use exceeds input when cache creation is missing",
+			mutate: func(fact *store.UsageFact) {
+				fact.InputTokens = token(10)
+				fact.ToolUsePromptTokens = token(11)
+				fact.CacheCreationTokens = nil
+				fact.ReportedFields = []string{"inputTokens", "outputTokens", "cachedTokens"}
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fact := completeFact()
+			test.mutate(&fact)
+			result, err := Calculate(fact, store.PriceVersion{InputRate: "1", OutputRate: "2", Currency: "USD"})
+			if err == nil || result.Status != PricingUsageInvalid {
+				t.Fatalf("unexpected result: %+v, err=%v", result, err)
+			}
+		})
+	}
+}
+
+func TestCalculateDoesNotTreatUnknownInputAsZero(t *testing.T) {
+	fact := completeFact()
+	fact.InputTokens = nil
+	fact.CachedTokens = token(1)
+	fact.ReportedFields = []string{"outputTokens", "cachedTokens", "cacheCreationTokens"}
+	result, err := Calculate(fact, store.PriceVersion{InputRate: "1", OutputRate: "2", Currency: "USD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != PricingPartial {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+}
+
+func TestCalculateRejectsOverflowingCacheTokenSubsets(t *testing.T) {
+	fact := completeFact()
+	fact.InputTokens = token(math.MaxInt64)
+	fact.CachedTokens = token(math.MaxInt64)
+	fact.CacheCreationTokens = token(1)
+	result, err := Calculate(fact, store.PriceVersion{InputRate: "0", OutputRate: "0", Currency: "USD"})
+	if err == nil || result.Status != PricingUsageInvalid || result.EstimatedCost != "" || result.Currency != "" || result.InvalidReason != "cached token subsets exceed input tokens" {
+		t.Fatalf("unexpected result: %+v, err=%v", result, err)
+	}
+}
+
+func TestCalculateAllowsCacheTokenSubsetsEqualToInput(t *testing.T) {
+	fact := completeFact()
+	fact.InputTokens = token(math.MaxInt64)
+	fact.OutputTokens = token(0)
+	fact.CachedTokens = token(math.MaxInt64 - 1)
+	fact.CacheCreationTokens = token(1)
+	result, err := Calculate(fact, store.PriceVersion{InputRate: "1", OutputRate: "2", Currency: "USD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != PricingPriced || result.EstimatedCost != "9223372036854.775807" {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+}
+
+func TestValidateTokenValuesUsesStableFieldOrder(t *testing.T) {
+	fact := completeFact()
+	fact.InputTokens = token(-1)
+	fact.OutputTokens = token(-2)
+	fact.CachedTokens = token(-3)
+	fact.CacheCreationTokens = token(-4)
+	fact.ReasoningTokens = token(-5)
+	fact.ToolUsePromptTokens = token(-6)
+	for i := 0; i < 100; i++ {
+		if reason := validateTokenValues(fact); reason != "inputTokens is negative" {
+			t.Fatalf("iteration %d returned unstable diagnosis %q", i, reason)
+		}
+	}
+}
+
+func TestCalculateRejectsNegativeTokens(t *testing.T) {
+	fact := completeFact()
+	fact.InputTokens = token(-1)
+	result, err := Calculate(fact, store.PriceVersion{InputRate: "1", OutputRate: "2", Currency: "USD"})
+	if err == nil || result.Status != PricingUsageInvalid || result.InvalidReason != "inputTokens is negative" {
 		t.Fatalf("unexpected result: %+v, err=%v", result, err)
 	}
 }
