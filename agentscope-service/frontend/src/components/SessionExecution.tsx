@@ -1,3 +1,4 @@
+import { randomId } from '@/lib/randomId';
 import { useEffect, useRef, useState } from 'react';
 import {
   AgentSessionEvent, AgentSessionSnapshot, AgentSubagentSnapshot, AgentTurn, getAgentSessionSnapshot, streamAgentSession, listAgentTurns,
@@ -61,7 +62,7 @@ export default function SessionExecution({ sessionId, readOnly = false }: { sess
     const turn = mode === 'steer' ? turns.find(item => item.status === 'running')?.id : undefined;
     if (mode === 'steer' && !turn) { setError('No running turn accepts steering.'); return; }
     const current = submission?.message === message && submission.mode === mode && submission.file === file && submission.turn === turn
-      ? submission : { message, mode, file, turn, key: crypto.randomUUID(), fileId: undefined as string | undefined };
+      ? submission : { message, mode, file, turn, key: randomId(), fileId: undefined as string | undefined };
     setSubmission(current);
     await act(async () => {
       if (file && !current.fileId) {
@@ -87,7 +88,7 @@ export default function SessionExecution({ sessionId, readOnly = false }: { sess
   function answer(event: AgentSessionEvent, allow?: boolean) {
     const id = String(event.data.request_id);
     const signature = JSON.stringify([id, allow, answers[id]]);
-    if (!answerKeys.current.has(signature)) answerKeys.current.set(signature, crypto.randomUUID());
+    if (!answerKeys.current.has(signature)) answerKeys.current.set(signature, randomId());
     void act(() => answerAgentActions(sessionId, String(event.data.turn_id), [{ request_id: id, allow,
       ...(allow === undefined ? { output: answers[id] || '' } : {}) }], answerKeys.current.get(signature)!));
   }

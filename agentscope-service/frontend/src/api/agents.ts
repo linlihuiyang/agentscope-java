@@ -1,3 +1,4 @@
+import { randomId } from "@/lib/randomId";
 import { namespaceHeaders } from "@/lib/namespaceScope";
 /*
  * Copyright 2024-2026 the original author or authors.
@@ -203,7 +204,7 @@ export async function getAgent(id: string): Promise<AgentDefinition> {
 export async function createAgent(req: AgentCreateRequest): Promise<AgentDefinition> {
   const agentKey = req.agentKey || (req.name || 'agent').trim().toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '') + `-${crypto.randomUUID().slice(0, 8)}`;
+    .replace(/^-+|-+$/g, '') + `-${randomId().slice(0, 8)}`;
   const runtimeKind = req.runtimeKind ?? 'managed';
   const configuration = runtimeKind === 'hosted-runtime'
     ? { runtimeProfileId: req.runtimeProfileId, runtimePoolId: req.runtimePoolId }

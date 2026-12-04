@@ -18,6 +18,7 @@ import {
   entityDisplayName,
   useEntityIdentities,
 } from "@/components/EntityIdentity";
+import { randomId } from "@/lib/randomId";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -567,7 +568,7 @@ function WorkflowDetail({ id }: { id: string }) {
                 size="sm"
                 disabled={!selectedRevision || !!definition.archivedAt}
                 onClick={() => {
-                  setRequestKey(crypto.randomUUID());
+                  setRequestKey(randomId());
                   setLaunch(true);
                 }}
               >

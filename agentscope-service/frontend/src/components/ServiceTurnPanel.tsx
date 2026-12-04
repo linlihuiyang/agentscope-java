@@ -1,3 +1,4 @@
+import { randomId } from '@/lib/randomId';
 import { useEffect, useRef, useState } from 'react';
 import { ServiceAPIError, ServiceClient, ServiceView, terminalTurn, type ServiceData, type ServiceEvent, type ServiceSnapshot } from '@/api/serviceSessions';
 import { Button } from '@/components/ui/button';
@@ -58,7 +59,7 @@ export function ServiceTurnPanel({ client, humanClient, turnId }: { client: Serv
 
   async function send(kind: 'actions' | 'inputs' | 'cancel' | 'resume', payload: ServiceData) {
     const identity = JSON.stringify([turnId, kind, payload, asHuman]);
-    if (pending.current?.identity !== identity) pending.current = { identity, key: crypto.randomUUID() };
+    if (pending.current?.identity !== identity) pending.current = { identity, key: randomId() };
     setBusy(true); setError('');
     try {
       const result = await commandClient.command(turnId, kind, payload, pending.current.key);

@@ -1,3 +1,4 @@
+import { randomId } from '@/lib/randomId';
 import { authHeaders, readApiError } from './http';
 import type { ManagedSession, CreateManagedSessionRequest } from './managedSessions';
 
@@ -62,9 +63,9 @@ export const submitAgentTurn = (session: string, message: string | AgentInput, i
     method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(typeof message === 'string' ? { message } : message),
   });
 export const cancelAgentTurn = (session: string, turn: string) =>
-  request<AgentTurn>(`${path(session)}/turns/${encodeURIComponent(turn)}/cancel`, { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } });
+  request<AgentTurn>(`${path(session)}/turns/${encodeURIComponent(turn)}/cancel`, { method: 'POST', headers: { 'Idempotency-Key': randomId() } });
 export const resumeAgentTurn = (session: string, turn: string) =>
-  request<AgentTurn>(`${path(session)}/turns/${encodeURIComponent(turn)}/resume`, { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } });
+  request<AgentTurn>(`${path(session)}/turns/${encodeURIComponent(turn)}/resume`, { method: 'POST', headers: { 'Idempotency-Key': randomId() } });
 export const answerAgentActions = async (session: string, turn: string, answers: ActionAnswer[], key: string) => {
   for (const [index, answer] of answers.entries()) {
     const { request_id, ...payload } = answer;

@@ -20,6 +20,7 @@ import type {
   AutomationTrigger,
   AutomationWrite,
 } from "@/api/automations";
+import { randomId } from "@/lib/randomId";
 
 export const defaultExecution = (): AutomationExecution => ({
   runbook: "",
@@ -36,7 +37,7 @@ export const defaultExecution = (): AutomationExecution => ({
 export const defaultTrigger = (
   type: "cron" | "webhook" = "cron",
 ): AutomationTrigger => ({
-  id: crypto.randomUUID(),
+  id: randomId(),
   type,
   enabled: true,
   ...(type === "cron"
