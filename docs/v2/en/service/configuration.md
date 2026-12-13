@@ -57,6 +57,7 @@ These are **Dataplane Spring properties**. Supply them through a loaded applicat
 | `builder.agent-api.trace-enabled` | `false` | Administrator diagnostics; ownership and ROLE_ADMIN / ROLE_SESSION_TRACE are still required |
 | `builder.agent-api.inbox-poll-ms` | `1000` | Durable task dispatch polling interval in milliseconds |
 | `builder.agent-api.export-poll-ms` | `5000` | Native-to-public event catch-up interval in milliseconds, not a token refresh interval |
+| `builder.session-event.mirror-item-delta-enabled` | `true` | Mirror `item.delta` public events into the control-plane outbox; `false` skips only `item.delta` for newly enqueued events |
 
 For example, in YAML actually loaded by Dataplane:
 
@@ -74,6 +75,12 @@ builder:
 
 Use your own notification host and model ID. Example prices illustrate format only; operators maintain actual prices. Missing prices mean incomplete cost data, not zero cost. Message/tool deltas are durable by default; preview is not required.
 
+`builder.session-event.mirror-item-delta-enabled` defaults to `true`, so binary releases keep the original delta mirror. Setting it to `false` stops only new `item.delta` reports from entering `builder_session_event_outbox`. Java public events, the Java snapshot and the Go public journal still contain delta events, so the SDK keeps its typing effect.
+
+The switch affects only later `enqueue` calls. Existing outbox rows are neither deleted nor marked delivered, and skipped deltas are never back-filled when it returns to `true`.
+
+Compose maps `BUILDER_SESSIONEVENT_MIRRORITEMDELTAENABLED` to the `data` service. After changing `.env`, recreate the container (`docker compose restart` does not refresh environment variables). Helm/Kubernetes deployments set the same Spring property in the Dataplane configuration actually loaded by the process.
+
 Replicas share the Data Plane database and a BaseStore supporting conditional writes. Filesystem storage can also be distributed. See [record locations](/v2/en/service/session-event-log). Disable proxy buffering for SSE, flush promptly and allow a sufficient read timeout. The 15-second heartbeat keeps the connection alive without promising model output.
 
 ## Paths and internal addresses
@@ -85,6 +92,8 @@ Release deployments share `/data/workspaces`. The control plane uses `CONTROL_PL
 ## Schema management
 
 Dataplane and Scheduler default to Hibernate `update`; Go runs migrations on startup. `BUILDER_JPA_DDL_AUTO=validate` checks existing tables without initializing a new database; use it only when you manage the schema separately. Back up and rehearse upgrades with the [operations guide](/v2/en/service/operations).
+
+Manual SQL is not executed by Hibernate `ddl-auto=update`: new environments must run `service-dataplane/src/main/resources/db/manual/agent-event-mirror-outbox-postgresql.sql`, which contains the `ix_event_outbox_pending` partial index (`WHERE delivered_at = 0`). On an existing PostgreSQL database run `deploy/builder-session-event-outbox-pending-index-postgresql.sql` instead (`CREATE INDEX CONCURRENTLY`, no transaction block), then check the index definition and `pg_index.indisvalid = true`.
 
 ## Verify a configuration change
 

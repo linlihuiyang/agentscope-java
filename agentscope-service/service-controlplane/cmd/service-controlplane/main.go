@@ -448,6 +448,8 @@ func main() {
 		"Interval for Runtime Host health and execution lease convergence.")
 	flag.DurationVar(&runtimeOfflineTimeout, "runtime-offline-timeout", 45*time.Second,
 		"Mark Runtime Hosts and Agent instances offline after this heartbeat gap.")
+	opts := zap.Options{Development: false}
+	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 	scopeMode = strings.ToLower(strings.TrimSpace(scopeMode))
 	if scopeMode != httpapi.ScopeModeSingle && scopeMode != httpapi.ScopeModeMulti {
@@ -474,9 +476,7 @@ func main() {
 
 	// Structured logging: default to production JSON; use console mode for
 	// local development via --log-format=console or AGENTSCOPE_DEV_LOG=true.
-	opts := zap.Options{
-		Development: false,
-	}
+	// --zap-log-level=debug enables V(1) projection samples for load tests.
 	if logFormat == "console" || os.Getenv("AGENTSCOPE_DEV_LOG") == "true" {
 		opts.Development = true
 	}

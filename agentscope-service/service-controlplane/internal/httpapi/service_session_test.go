@@ -19,6 +19,7 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -314,6 +315,60 @@ func TestPublicSessionExternalConversationDispatchAndReplay(t *testing.T) {
 	inv, err := st.Endpoints().GetInvocation(t.Context(), uuid.MustParse(turn["id"].(string)))
 	if err != nil || inv.Mode != model.EndpointConversationMode || inv.SessionID == "" {
 		t.Fatal("external Session binding invalid", inv, err)
+	}
+}
+
+// Cursor boundaries must not change with the single-range-read journal: an
+// after below the committed floor is 410, beyond head is 409, malformed input
+// stays 400, and a cursor exactly at the floor still returns an empty page.
+func TestPublicSessionEventCursorBoundaries(t *testing.T) {
+	s, st, a := sessionTestFixture(t)
+	v := decodeSessionTest(t, sessionTestRequest(s, "POST", "/api/v1/agent-sessions",
+		`{"target":{"type":"agent","id":"`+a.ID.String()+`"}}`, "create", ""), 201)
+	sessionID := uuid.MustParse(v["id"].(string))
+	base := "/api/v1/agent-sessions/" + sessionID.String()
+	decodeSessionTest(t, sessionTestRequest(s, "POST", base+"/turns", `{"message":"hello"}`, "turn", ""), 202)
+
+	journal := serviceapi.Journal{Store: st, Tenant: "t", InvocationID: sessionID}
+	const seeded = 3
+	for n := 0; n < seeded; n++ {
+		if _, err := journal.Append(t.Context(), fmt.Sprintf("cursor-seed-%d", n), "item.delta",
+			map[string]any{"item_id": "m", "content": []any{map[string]any{"type": "text", "text": "x"}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Projection appends Turn-level events to the Session journal on the first
+	// read, so use the returned head as the boundary instead of a fixed count.
+	page := decodeSessionTest(t, sessionTestRequest(s, "GET", base+"/events", "", "", ""), 200)
+	if len(page["data"].([]any)) < seeded {
+		t.Fatalf("seeded events disappeared: %+v", page)
+	}
+	head, err := serviceapi.Position(sessionID, page["next_cursor"].(string))
+	if err != nil || head < seeded {
+		t.Fatalf("invalid head cursor: %+v err=%v", page["next_cursor"], err)
+	}
+	for _, query := range []string{"?after=not-a-cursor", "?limit=1001",
+		"?after=" + serviceapi.Cursor(uuid.New(), 1)} {
+		if w := sessionTestRequest(s, "GET", base+"/events"+query, "", "", ""); w.Code != 400 {
+			t.Fatalf("%s: status=%d body=%s", query, w.Code, w.Body)
+		}
+	}
+	future := serviceapi.Cursor(sessionID, head+1)
+	if w := sessionTestRequest(s, "GET", base+"/events?after="+future, "", "", ""); w.Code != 409 {
+		t.Fatalf("after beyond head: status=%d body=%s", w.Code, w.Body)
+	}
+	if _, err := journal.PruneEvents(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	expired := serviceapi.Cursor(sessionID, head-1)
+	gone := decodeSessionTest(t, sessionTestRequest(s, "GET", base+"/events?after="+expired, "", "", ""), 410)
+	if gone["error"] != "cursor_expired" || gone["snapshot_url"] != base+"/snapshot" {
+		t.Fatalf("after below floor did not point at the snapshot: %+v", gone)
+	}
+	atFloor := serviceapi.Cursor(sessionID, head)
+	empty := decodeSessionTest(t, sessionTestRequest(s, "GET", base+"/events?after="+atFloor, "", "", ""), 200)
+	if len(empty["data"].([]any)) != 0 || empty["next_cursor"] != atFloor {
+		t.Fatalf("cursor at floor changed: %+v", empty)
 	}
 }
 

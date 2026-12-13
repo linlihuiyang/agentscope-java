@@ -18,6 +18,10 @@ CREATE TABLE IF NOT EXISTS builder_session_event_outbox (
 );
 CREATE INDEX IF NOT EXISTS ix_event_outbox_delivery ON builder_session_event_outbox(delivered_at,next_attempt_at,lease_until);
 CREATE INDEX IF NOT EXISTS ix_event_outbox_session ON builder_session_event_outbox(session_id,event_seq);
+-- The deliverable query selects the earliest pending sequence per session. This
+-- partial index keeps the candidate scan proportional to pending rows only.
+-- JPA @Index cannot express the predicate, so this stays a manual migration.
+CREATE INDEX IF NOT EXISTS ix_event_outbox_pending ON builder_session_event_outbox(session_id,event_seq) WHERE delivered_at = 0;
 CREATE INDEX IF NOT EXISTS ix_event_outbox_attempt ON builder_session_event_outbox(session_id,attempt_id,delivered_at);
 CREATE TABLE IF NOT EXISTS builder_session_execution_scope (
     admission_id varchar(128) PRIMARY KEY,

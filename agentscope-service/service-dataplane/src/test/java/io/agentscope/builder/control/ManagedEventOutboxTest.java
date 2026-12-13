@@ -19,8 +19,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -133,11 +135,15 @@ class ManagedEventOutboxTest {
                             return row;
                         });
         TransactionSynchronizationManager.setActualTransactionActive(true);
-        outbox = new ManagedEventOutbox(events, scopes, fences, tx, mapper, client);
+        outbox = new ManagedEventOutbox(events, scopes, fences, tx, mapper, client, true);
     }
 
     private static StoredReport report(SessionEventOutboxEntity row) {
         return new StoredReport(row.sessionId, row.attemptId, row.reportJson);
+    }
+
+    private static SessionEventDto event(String id, long sequence, String type) {
+        return new SessionEventDto(id, "session", sequence, type, Map.of(), null, 7);
     }
 
     @AfterEach
@@ -146,12 +152,56 @@ class ManagedEventOutboxTest {
     }
 
     @Test
+    void enabledDeltaMirrorWritesDeltaIntoTheOutbox() {
+        outbox.enqueue(event("delta", 102, "item.delta"), original);
+        assertThat(savedEvents).containsOnlyKeys("delta");
+        assertThat(savedEvents.get("delta").eventSeq).isEqualTo(102);
+    }
+
+    @Test
+    void disabledDeltaMirrorSkipsOnlyExactItemDeltaBeforeScopeFenceAndTransaction() {
+        var filtered = new ManagedEventOutbox(events, scopes, fences, tx, mapper, client, false);
+        TransactionSynchronizationManager.clear();
+        filtered.enqueue(event("delta-102", 102, "item.delta"), original);
+        filtered.enqueue(event("delta-103", 103, "item.delta"), original);
+        assertThat(savedEvents).isEmpty();
+        verifyNoInteractions(fences);
+        verify(scopes, never()).findBySessionIdAndAttemptId(anyString(), any());
+        verify(events, never()).insertIfAbsent(any());
+
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+        filtered.enqueue(event("started", 101, "item.started"), original);
+        filtered.enqueue(event("completed", 104, "item.completed"), original);
+        filtered.enqueue(event("tool", 105, "tool.completed"), original);
+        filtered.enqueue(event("turn", 106, "turn.completed"), original);
+        filtered.enqueue(event("delta-like", 107, "item.delta.extra"), original);
+        assertThat(savedEvents)
+                .containsOnlyKeys("started", "completed", "tool", "turn", "delta-like");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void filteredDeltaSequenceGapDoesNotBlockTheCompletedEvent() {
+        var filtered = new ManagedEventOutbox(events, scopes, fences, tx, mapper, client, false);
+        filtered.enqueue(event("started", 101, "item.started"), original);
+        filtered.enqueue(event("delta-102", 102, "item.delta"), original);
+        filtered.enqueue(event("delta-103", 103, "item.delta"), original);
+        filtered.enqueue(event("completed", 104, "item.completed"), original);
+        assertThat(savedEvents).containsOnlyKeys("started", "completed");
+
+        doNothing().when(client).sendSessionEventReport(anyString(), any());
+        assertThat(filtered.deliver("completed")).isTrue();
+        assertThat(filtered.status("session", "attempt-a"))
+                .isEqualTo(new ManagedEventOutbox.DeliveryStatus(1, 104, 104));
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void personalChatEventsSurviveRestartAndRetryWithoutAnAttemptFence() {
         outbox.beginAdmission("session", "chat-admission", SessionEventScope.NONE);
         outbox.bindRun("chat-admission", "chat-run", 0);
         outbox.finishAdmission("chat-admission");
-        var restarted = new ManagedEventOutbox(events, scopes, fences, tx, mapper, client);
+        var restarted = new ManagedEventOutbox(events, scopes, fences, tx, mapper, client, true);
         var event =
                 new SessionEventDto(
                         "chat-event",
@@ -185,7 +235,7 @@ class ManagedEventOutboxTest {
         assertThat(restarted.deliver(event.id())).isFalse();
         assertThat(savedEvents.get(event.id()).lastError).contains("CP unavailable");
         savedEvents.get(event.id()).nextAttemptAt = 0;
-        var retry = new ManagedEventOutbox(events, scopes, fences, tx, mapper, client);
+        var retry = new ManagedEventOutbox(events, scopes, fences, tx, mapper, client, true);
         assertThat(retry.deliver(event.id())).isTrue();
         assertThat(retry.deliver(event.id())).isFalse();
         ArgumentCaptor<Map<String, Object>> reports = ArgumentCaptor.forClass(Map.class);
@@ -246,7 +296,7 @@ class ManagedEventOutboxTest {
         outbox.finishAdmission("admission-a");
         outbox.beginAdmission("session", "admission-b", replacement);
         outbox.bindRun("admission-b", "run-b", 8);
-        var restarted = new ManagedEventOutbox(events, scopes, fences, tx, mapper, client);
+        var restarted = new ManagedEventOutbox(events, scopes, fences, tx, mapper, client, true);
         assertThat(restarted.scopeForRun("session", "run-a")).isEqualTo(original);
         assertThat(restarted.scopeForRun("session", "run-b")).isEqualTo(replacement);
         assertThatThrownBy(() -> restarted.scopeForRun("different-session", "run-a"))
@@ -274,7 +324,7 @@ class ManagedEventOutboxTest {
         assertThat(outbox.status("session", "attempt-a").pending()).isEqualTo(1);
         assertThat(savedEvents.get("event").lastError).contains("CP unavailable");
         savedEvents.get("event").nextAttemptAt = 0;
-        var restarted = new ManagedEventOutbox(events, scopes, fences, tx, mapper, client);
+        var restarted = new ManagedEventOutbox(events, scopes, fences, tx, mapper, client, true);
         assertThat(restarted.deliver("event")).isTrue();
         assertThat(restarted.status("session", "attempt-a").pending()).isZero();
         assertThat(restarted.status("session", "attempt-a").lastDeliveredSeq()).isEqualTo(4);

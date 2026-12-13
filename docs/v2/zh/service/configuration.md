@@ -57,6 +57,7 @@ Application 的并发和 token 预算通过 Application API 管理；Session 的
 | `builder.agent-api.trace-enabled` | `false` | 管理员诊断；启用后仍检查 session 所有者及 ROLE_ADMIN / ROLE_SESSION_TRACE |
 | `builder.agent-api.inbox-poll-ms` | `1000` | 持久任务队列的派发轮询间隔（毫秒） |
 | `builder.agent-api.export-poll-ms` | `5000` | 原生日志公共事件补导出轮询间隔（毫秒），不是 SSE token 刷新周期 |
+| `builder.session-event.mirror-item-delta-enabled` | `true` | 是否把 `item.delta` 公共事件镜像到控制面 outbox；设为 `false` 时仅跳过新入队的 `item.delta` |
 
 在 Dataplane 实际加载的 YAML 中，例如：
 
@@ -74,6 +75,12 @@ builder:
 
 替换为你的通知主机和模型标识。示例价格只用于展示格式，实际价格由部署方维护。未配置价格时费用显示不完整，不能按零费用处理。SSE 消息与工具增量默认持久保存，无需开启 preview。
 
+`builder.session-event.mirror-item-delta-enabled` 默认 `true`，二进制发布保持原有 delta 镜像行为。设为 `false` 只阻止新产生的 `item.delta` report 写入 `builder_session_event_outbox`。Java 公开事件、Java snapshot 和 Go 公开日志仍保存 delta，SDK 打字效果不变。
+
+开关只影响之后的 `enqueue` 调用。既有 outbox 行不删除、不标记为已投递，恢复 `true` 后也不补投已跳过的 delta。
+
+Compose 已把 `BUILDER_SESSIONEVENT_MIRRORITEMDELTAENABLED` 映射到 `data` 服务。修改 `.env` 后必须重建容器（`docker compose restart` 不会刷新环境变量）。Helm/Kubernetes 部署要在进程实际加载的 Dataplane Spring 配置中设置同名属性。
+
 多副本共享 Data Plane 数据库及支持条件写入的 BaseStore；工作文件的 Filesystem 也可使用分布式后端。日志位置见[存储说明](/v2/zh/service/session-event-log)。代理应关闭 SSE 缓冲、及时转发并配置足够的读取超时；15 秒心跳只保持连接，不表示模型有输出。
 
 ## 文件与组件地址
@@ -85,6 +92,8 @@ builder:
 ## 版本与迁移
 
 Dataplane/Scheduler 默认使用 Hibernate `update`，Go 在启动时执行迁移。`BUILDER_JPA_DDL_AUTO=validate` 只校验已有表，不初始化新数据库；仅在已自行完成 schema 管理时使用。升级前按[运维指南](/v2/zh/service/operations)备份和演练。
+
+手工 SQL 不会由 Hibernate `ddl-auto=update` 执行：新环境必须运行 `service-dataplane/src/main/resources/db/manual/agent-event-mirror-outbox-postgresql.sql`，其中包含 `ix_event_outbox_pending` 部分索引（`WHERE delivered_at = 0`）。已有 PostgreSQL 数据库改运行 `deploy/builder-session-event-outbox-pending-index-postgresql.sql`（`CREATE INDEX CONCURRENTLY`，无事务块），执行后核对索引定义和 `pg_index.indisvalid = true`。
 
 ## 修改后如何确认生效
 

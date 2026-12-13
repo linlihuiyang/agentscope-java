@@ -91,6 +91,9 @@ services:
       <<: *runtime-env
       SERVER_PORT: 8082
       BUILDER_DATAPLANE_PUBLIC_URL: http://data:8082
+      # Default true: binary releases keep the original delta mirror. Changing .env
+      # requires recreating the data container, not just `docker compose restart`.
+      BUILDER_SESSIONEVENT_MIRRORITEMDELTAENABLED: ${BUILDER_SESSIONEVENT_MIRRORITEMDELTAENABLED:-true}
     volumes:
       - workspaces:/data/workspaces
     healthcheck: *java-health

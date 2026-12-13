@@ -34,6 +34,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -51,6 +52,7 @@ public class ManagedEventOutbox {
     private final TransactionTemplate tx;
     private final ObjectMapper mapper;
     private final ControlPlaneClient client;
+    private final boolean mirrorItemDeltaEnabled;
     private final Set<String> activeSessions = ConcurrentHashMap.newKeySet();
 
     public ManagedEventOutbox(
@@ -59,17 +61,25 @@ public class ManagedEventOutbox {
             SessionEventFenceRepository fences,
             TransactionTemplate tx,
             ObjectMapper mapper,
-            ControlPlaneClient client) {
+            ControlPlaneClient client,
+            @Value("${builder.session-event.mirror-item-delta-enabled:true}")
+                    boolean mirrorItemDeltaEnabled) {
         this.events = events;
         this.scopes = scopes;
         this.fences = fences;
         this.tx = tx;
         this.mapper = mapper;
         this.client = client;
+        this.mirrorItemDeltaEnabled = mirrorItemDeltaEnabled;
     }
 
     /** Called inside the source-event transaction. Failure must roll it back. */
     public void enqueue(SessionEventDto event, SessionEventScope scope) {
+        // Delta reports are only mirrored to the control plane; skipping one must not
+        // touch the scope, fence, report serialization or the source transaction.
+        if (!mirrorItemDeltaEnabled && "item.delta".equals(event.type())) {
+            return;
+        }
         SessionEventScope captured = scope == null ? SessionEventScope.NONE : scope;
         if (!captured.managed()) {
             // Generic events from task sessions must not block the queue with unfenced reports.
@@ -285,10 +295,9 @@ public class ManagedEventOutbox {
                                 try {
                                     for (int batch = 0; batch < 128; batch++) {
                                         var next =
-                                                events
-                                                        .findFirstBySessionIdAndDeliveredAtOrderByEventSeqAsc(
-                                                                candidate.sessionId, 0);
-                                        if (next.isEmpty() || !deliver(next.get().eventId)) return;
+                                                events.findPending(
+                                                        candidate.sessionId, PageRequest.of(0, 1));
+                                        if (next.isEmpty() || !deliver(next.get(0).eventId)) return;
                                     }
                                 } catch (RuntimeException error) {
                                     LOG.warn(

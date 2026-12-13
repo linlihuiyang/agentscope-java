@@ -30,16 +30,23 @@ public interface SessionEventOutboxRepository
     @Query("select e from SessionEventOutboxEntity e where e.eventId=:id")
     Optional<SessionEventOutboxEntity> lockById(@Param("id") String id);
 
+    // The pending partial index (WHERE delivered_at = 0) only applies while the
+    // predicate is a constant in the SQL, including in a generic prepared plan.
+    // Choose each session's earliest pending sequence without considering backoff
+    // or lease, then let the outer filters block instead of delivering out of order.
     @Query(
             "select e from SessionEventOutboxEntity e where e.deliveredAt=0 and"
-                    + " e.nextAttemptAt<=:now and e.leaseUntil<=:now and not exists (select"
-                    + " older.eventId from SessionEventOutboxEntity older where"
-                    + " older.sessionId=e.sessionId and older.eventSeq<e.eventSeq and"
-                    + " older.deliveredAt=0) order by e.createdAt,e.eventSeq")
+                    + " e.nextAttemptAt<=:now and e.leaseUntil<=:now and e.eventSeq ="
+                    + " (select min(older.eventSeq) from SessionEventOutboxEntity older where"
+                    + " older.sessionId=e.sessionId and older.deliveredAt=0)"
+                    + " order by e.createdAt,e.eventSeq")
     List<SessionEventOutboxEntity> findDeliverable(@Param("now") long now, Pageable page);
 
-    Optional<SessionEventOutboxEntity> findFirstBySessionIdAndDeliveredAtOrderByEventSeqAsc(
-            String sessionId, long deliveredAt);
+    @Query(
+            "select e from SessionEventOutboxEntity e where e.sessionId=:sessionId and"
+                    + " e.deliveredAt=0 order by e.eventSeq")
+    List<SessionEventOutboxEntity> findPending(
+            @Param("sessionId") String sessionId, Pageable pageable);
 
     List<SessionEventOutboxEntity> findBySessionIdAndAttemptIdOrderByEventSeqAsc(
             String sessionId, String attemptId);

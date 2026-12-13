@@ -277,6 +277,162 @@ func TestManagedRunningEventStartsAssignedAttempt(t *testing.T) {
 	}
 }
 
+// A long managed generation mirrors no item.delta reports into the control
+// plane. The independent heartbeat must be enough to keep the execution lease,
+// Busy state and terminal handling intact.
+func TestManagedHeartbeatOnlyLongGenerationKeepsRunningFence(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Config{Driver: store.DriverMemory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	agentID := uuid.New()
+	issue, err := st.Collaboration().CreateIssue(ctx, &controlmodel.Issue{
+		Tenant: "tenant-a", Namespace: "default", Title: "managed long generation",
+		Creator:      controlmodel.Actor{Type: controlmodel.ActorHuman, Ref: "owner"},
+		AssigneeType: controlmodel.AssigneeAgent, AssigneeRef: agentID.String(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks, err := st.Collaboration().ListAgentTasks(ctx, store.AgentTaskFilter{IssueID: issue.ID, Limit: 2})
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("task setup: tasks=%+v err=%v", tasks, err)
+	}
+	claimed, attempt, err := st.Collaboration().ClaimAgentTaskWithAttempt(ctx,
+		store.TaskClaim{TaskID: tasks[0].ID, ExpectedVersion: tasks[0].Version, SessionID: "managed-long-1"},
+		&controlmodel.ExecutionAttempt{BackendKind: controlmodel.DataPlaneManaged,
+			State: controlmodel.ExecutionAssigned, SessionID: "managed-long-1", TurnID: "turn-long-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy := false
+	session, err := st.Sessions().Upsert(ctx, &store.Session{
+		Tenant: claimed.Tenant, Namespace: claimed.Namespace, SessionID: "managed-long-1",
+		AgentID: agentID, AgentName: "managed-worker", Framework: string(controlmodel.DataPlaneManaged),
+		Phase: store.SessionPhaseIdle, Busy: &busy, AgentTaskID: &claimed.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(ServerOptions{Store: st, InternalToken: "internal-secret"})
+	eventsPath := "/api/internal/runtime-sessions/" + session.SessionID + "/events"
+	heartbeatPath := "/api/internal/runtime-sessions/" + session.SessionID + "/heartbeat"
+	post := func(path string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		data, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(data))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Builder-Internal-Token", "internal-secret")
+		response := httptest.NewRecorder()
+		srv.router.ServeHTTP(response, req)
+		return response
+	}
+	report := func(id, eventType string, seq int64, payload map[string]any) {
+		t.Helper()
+		body := managedSessionEventReport{ID: id, SessionID: session.SessionID, Seq: seq,
+			Type: eventType, Payload: payload, CreatedAt: time.Now().UnixMilli(),
+			AgentTaskID: claimed.ID.String(), AttemptID: attempt.ID.String(),
+			DispatchGen: attempt.DispatchGeneration, TurnID: attempt.TurnID}
+		if response := post(eventsPath, body); response.Code != http.StatusNoContent {
+			t.Fatalf("report %s: status=%d body=%s", eventType, response.Code, response.Body.String())
+		}
+	}
+	report("evt-running", "session.status_running", 1, map[string]any{"status": "running"})
+	active, err := st.Sessions().GetByID(ctx, session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active.Phase != store.SessionPhaseActive || active.Busy == nil || !*active.Busy || active.LastActiveAt == nil {
+		t.Fatalf("running report did not activate the session: %+v", active)
+	}
+	lastActive := *active.LastActiveAt
+	events, err := st.Events().List(ctx, session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventCount := len(events)
+
+	heartbeat := managedSessionHeartbeat{AttemptID: attempt.ID,
+		DispatchGen: attempt.DispatchGeneration, TurnID: attempt.TurnID}
+	for round := 0; round < 3; round++ {
+		// Compress a long report-free generation: let the lease nearly expire
+		// without sending any event report, then only send a heartbeat.
+		current, err := st.ExecutionAttempts().Get(ctx, attempt.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = st.ExecutionAttempts().RenewLease(ctx, attempt.ID,
+			current.LeaseToken, current.FencingToken, time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+		if response := post(heartbeatPath, heartbeat); response.Code != http.StatusNoContent {
+			t.Fatalf("round %d heartbeat: status=%d body=%s", round, response.Code, response.Body.String())
+		}
+		renewed, err := st.ExecutionAttempts().Get(ctx, attempt.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if renewed.LeaseExpiresAt == nil || !renewed.LeaseExpiresAt.After(time.Now().Add(40*time.Second)) ||
+			renewed.LeaseToken != attempt.LeaseToken || renewed.FencingToken != attempt.FencingToken ||
+			renewed.DispatchGeneration != attempt.DispatchGeneration || renewed.State != controlmodel.ExecutionRunning {
+			t.Fatalf("round %d heartbeat did not renew the live fence: %+v", round, renewed)
+		}
+		liveTask, err := st.Collaboration().GetAgentTask(ctx, claimed.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		liveSession, err := st.Sessions().GetByID(ctx, session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempts, err := st.ExecutionAttempts().List(ctx, store.ExecutionAttemptFilter{AgentTaskID: claimed.ID, Limit: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if liveTask.Status != controlmodel.AgentTaskRunning || liveTask.CurrentAttemptID == nil ||
+			*liveTask.CurrentAttemptID != attempt.ID || len(attempts) != 1 {
+			t.Fatalf("round %d report-free generation requeued or duplicated work: task=%+v attempts=%+v",
+				round, liveTask, attempts)
+		}
+		if liveSession.Phase != store.SessionPhaseActive || liveSession.Busy == nil || !*liveSession.Busy ||
+			liveSession.LastActiveAt == nil || !liveSession.LastActiveAt.Equal(lastActive) {
+			t.Fatalf("round %d session left the running state: %+v", round, liveSession)
+		}
+		currentEvents, err := st.Events().List(ctx, session.ID)
+		if err != nil || len(currentEvents) != eventCount {
+			t.Fatalf("round %d heartbeat changed the event log: %+v err=%v", round, currentEvents, err)
+		}
+	}
+
+	// The terminal report still follows the original state machine after a long
+	// heartbeat-only generation; the old fence must not be usable afterwards.
+	report("evt-error", "session.error", 2, map[string]any{"error": map[string]any{
+		"code": "model_call_failed", "message": "provider unavailable"}})
+	failedTask, err := st.Collaboration().GetAgentTask(ctx, claimed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failedAttempt, err := st.ExecutionAttempts().Get(ctx, attempt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := st.ExecutionAttempts().List(ctx, store.ExecutionAttemptFilter{AgentTaskID: claimed.ID, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failedTask.Status != controlmodel.AgentTaskFailed || failedTask.ErrorCode != "model_call_failed" ||
+		failedAttempt.State != controlmodel.ExecutionFailed || len(attempts) != 1 {
+		t.Fatalf("terminal report did not settle the original attempt: task=%+v attempt=%+v attempts=%+v",
+			failedTask, failedAttempt, attempts)
+	}
+	if response := post(heartbeatPath, heartbeat); response.Code != http.StatusGone {
+		t.Fatalf("terminal fence heartbeat: status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
 func TestManagedIdleFailsTaskThatReturnedWithoutTerminalAction(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, store.Config{Driver: store.DriverMemory})

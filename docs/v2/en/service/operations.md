@@ -34,6 +34,8 @@ Read the release's migration and compatibility notes and rehearse against a test
 
 Go runs product and runtime migrations on startup; Java currently updates schema through Hibernate. Rolling back images does not establish that an older version can read a newer schema.
 
+The phase-one outbox work changes only service-internal contracts: `SessionEventOutboxRepository.findFirstBySessionIdAndDeliveredAtOrderByEventSeqAsc` becomes `findPending(sessionId, Pageable)`, the `ManagedEventOutbox` constructor takes the `builder.session-event.mirror-item-delta-enabled` flag, and `KVRepository` gains `SearchAfter`. Public HTTP APIs, event payloads, SDK messages and serialized state are unchanged; the only schema addition is the `ix_event_outbox_pending` partial index. Code compiled against those internal signatures must be rebuilt with this release.
+
 Managed Session event writers use `builder_session_event_sequence` to allocate sequences and `builder_session_event_identity` to serialize immutable event IDs within the event transaction. Hibernate creates these tables with `ddl-auto=update`. If you manage schema explicitly (`validate` or `none`), create them in the configured Dataplane schema before starting the updated writers:
 
 ```sql
@@ -55,6 +57,28 @@ Stop all old event writers during this upgrade; do not mix replicas using `MAX(s
 Ordinary event appends, transcript clearing, and deleted-session purging start `READ_COMMITTED` transactions when no caller transaction exists. They join an existing transaction without changing its isolation level or rollback behavior. Command appends require an existing caller transaction. On MySQL, a caller using `REPEATABLE_READ` can still retain range locks during clearing and delay unrelated session writes; use `READ_COMMITTED` for enclosing transactions that need to avoid that contention.
 
 If a native export cursor acknowledgement fails after SQL commits, the command remains successful and the service logs the pending acknowledgement. Periodic export repair replays the immutable events and advances the cursor after storage recovers.
+
+## One-time session runtime history purge (240 only)
+
+`agentscope-service/deploy/purge-session-runtime-history-postgresql.sql` clears the complete session runtime domain on the **240 test environment only**: Java event, outbox, fence, execution scope, sequence, identity and export-source tables; Go Session, Turn, invocation and `session_events` tables; projection checkpoints and source receipts; journal namespaces in `rt.dp_kv`; and cursor/sequence state. Accounts, Agents, Applications, credentials, Vault and other non-session definitions are preserved. `rt.dp_kv` is a general KV store and is never truncated: every delete uses an explicit tenant plus namespace allowlist.
+
+The script is **never** invoked by application startup or a normal upgrade. An operator runs it manually with `psql`, supplying `-v purge_db`, `-v cp_tenant` and `-v dp_tenant`, in this order:
+
+1. Record the pre-cleanup outbox, `session_events` and `rt.dp_kv` sizes (script STEP 0), then stop SDK ingress and all Java and Go writers.
+2. Back up the database, volumes and keys, and confirm the target host, database and schemas are 240 only.
+3. Rehearse the script on a restored copy of that backup; verify the table, namespace, tenant and foreign-key allowlists against the 240 schema first.
+4. Execute the script in the maintenance window, then verify residual rows, non-session sentinels (including application credentials), schema integrity and definition-table counts.
+5. Restart the components and run a new-session smoke test with one complete message.
+
+Performance baselines start from the empty runtime domain produced by this cleanup; do not mix pre-cleanup sizes or old sessions into later measurements. The cleanup cannot be undone session by session: only a full restore of the maintenance-window backup on an idle database reverses it, and an old backup must not be restored into a database that already produced new sessions.
+
+## Projection instrumentation (240 load tests)
+
+The Go control plane emits one structured `public session projection` sample per `projectPublicSession` call. It carries `session_id` (masked to the first 8 characters), `duration_ms`, `lock_wait_ms`, `hold_ms`, Go journal replay fields (`journal_pages`, `journal_full_pages`, `journal_empty_pages`, `journal_events`, `journal_page_latency_ms`) and Java `/events` catch-up fields (`java_requests`, `java_events`, `java_full_pages`, `java_empty_pages`, `java_page_latency_ms`). Only full 500-event Java catch-up pages count toward `java_full_pages`; native 100-event pages are counted in `java_requests` and `java_events` only.
+
+`public session snapshot` and `public session events request` samples carry `duration_ms` and `status` (compute the 500 ratio from `status`), and `public session event stream first frame` carries `first_frame_ms`. Failures (status >= 500), slow snapshots or first frames above 5 seconds, and projections with more than five full Java catch-up pages are always logged (the latter as `slow public session projection`). A long-lived SSE stream is not marked slow by duration alone.
+
+Full samples are V(1). For load tests start the control plane with `--zap-log-level=debug`; this does not change the default production log level. `AGENTSCOPE_DEV_LOG=true` also enables a development logger. Aggregate complete samples to compute p95 and the phase-two gate: normal-deployment Info-only logs are not sufficient.
 
 ## Recover
 

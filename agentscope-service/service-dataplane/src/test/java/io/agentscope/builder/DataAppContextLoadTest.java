@@ -15,6 +15,12 @@
  */
 package io.agentscope.builder;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
+import io.agentscope.builder.control.ManagedEventOutbox;
+import io.agentscope.builder.web.managed.SessionEventDto;
+import io.agentscope.builder.web.managed.service.SessionEventScope;
+import io.agentscope.builder.web.persistence.jpa.SessionEventOutboxRepository;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
@@ -23,14 +29,18 @@ import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
+import org.springframework.transaction.support.TransactionTemplate;
 import reactor.core.publisher.Flux;
 
 @SpringBootTest(classes = DataApp.class, webEnvironment = SpringBootTest.WebEnvironment.NONE)
@@ -54,9 +64,30 @@ import reactor.core.publisher.Flux;
             "spring.sql.init.mode=never"
         })
 class DataAppContextLoadTest {
+    @Autowired ManagedEventOutbox outbox;
+    @Autowired SessionEventOutboxRepository delivery;
+    @Autowired TransactionTemplate transactions;
 
     @Test
     void contextLoads() {}
+
+    /** No property configured: the @Value default must keep the original delta mirror. */
+    @Test
+    void unsetMirrorPropertyStillWritesDeltaIntoTheOutbox() {
+        String session = "default-delta-" + UUID.randomUUID();
+        String admission = session + "-admission";
+        String run = session + "-run";
+        String id = session + "-delta";
+        outbox.beginAdmission(session, admission, SessionEventScope.NONE);
+        outbox.bindRun(admission, run, 0);
+        transactions.executeWithoutResult(
+                status ->
+                        outbox.enqueue(
+                                new SessionEventDto(
+                                        id, session, 1, "item.delta", Map.of(), null, 7),
+                                outbox.scopeForRun(session, run).forNativeFact()));
+        assertThat(delivery.findById(id)).isPresent();
+    }
 
     @TestConfiguration
     static class StubModelConfig {

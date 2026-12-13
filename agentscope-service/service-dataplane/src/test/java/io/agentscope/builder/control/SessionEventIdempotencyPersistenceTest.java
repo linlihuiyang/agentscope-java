@@ -106,7 +106,8 @@ class SessionEventIdempotencyPersistenceTest {
                         fences,
                         tx,
                         mapper,
-                        new ControlPlaneClient("http://unused.invalid", "test", mapper));
+                        new ControlPlaneClient("http://unused.invalid", "test", mapper),
+                        true);
         log =
                 new SessionEventLog(
                         repository,

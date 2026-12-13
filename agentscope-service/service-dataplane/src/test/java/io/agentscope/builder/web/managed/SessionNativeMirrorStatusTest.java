@@ -80,6 +80,25 @@ class SessionNativeMirrorStatusTest {
     }
 
     @Test
+    void filteredTailDeltasDoNotBlockTerminalReadyWhilePendingFormalEventsDo() {
+        var admission = new SessionExecutionScopeEntity();
+        admission.finished = true;
+        admissions = List.of(admission);
+        // Only mirrored events contribute to the watermark: 104 is the last formal
+        // event and the tail deltas were never enqueued.
+        when(outbox.status("session", "attempt")).thenReturn(new DeliveryStatus(0, 104, 104));
+        assertThat(service.mirrorStatus("session", "attempt"))
+                .containsEntry("ready", true)
+                .containsEntry("last_enqueued_seq", 104L);
+        when(outbox.status("session", "attempt")).thenReturn(new DeliveryStatus(1, 104, 101));
+        assertThat(service.mirrorStatus("session", "attempt"))
+                .containsEntry("ready", false)
+                .containsEntry("pending", 1L);
+        when(outbox.status("session", "attempt")).thenReturn(new DeliveryStatus(0, 104, 101));
+        assertThat(service.mirrorStatus("session", "attempt")).containsEntry("ready", true);
+    }
+
+    @Test
     void expiredAdmissionStillWaitsForItsNativeWriterThenRefreshesCommittedPrefix() {
         var admission = new SessionExecutionScopeEntity();
         admission.runId = "run";

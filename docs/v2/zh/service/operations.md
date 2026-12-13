@@ -34,6 +34,8 @@ Kubernetes 同样需要数据库备份与 PVC 快照；根据存储提供程序�
 
 Go 在启动时执行产品与运行状态迁移，Java 当前通过 Hibernate 更新表结构。组件镜像回退不保证旧版本可以读取新 schema。
 
+第一阶段 outbox 改造只变更服务内部契约：`SessionEventOutboxRepository.findFirstBySessionIdAndDeliveredAtOrderByEventSeqAsc` 改为 `findPending(sessionId, Pageable)`，`ManagedEventOutbox` 构造器新增 `builder.session-event.mirror-item-delta-enabled` 参数，`KVRepository` 新增 `SearchAfter`。公开 HTTP API、事件 payload、SDK 消息与序列化状态不变；schema 唯一新增项是 `ix_event_outbox_pending` 部分索引。依赖这些内部签名的代码必须随本版本一起重新编译。
+
 Managed Session 事件写入通过 `builder_session_event_sequence` 分配序号，通过 `builder_session_event_identity` 串行化不可变事件 ID 的写入，两者与事件在同一事务中提交。使用 `ddl-auto=update` 时 Hibernate 会自动建表；若显式管理表结构（`validate` 或 `none`），应在启动新版写入实例前，在配置的 Dataplane schema 中创建：
 
 ```sql
@@ -55,6 +57,28 @@ CREATE INDEX ix_session_event_identity_session
 没有调用方事务时，普通事件追加、清空对话记录和已删除会话清理均使用 `READ_COMMITTED` 事务；已有事务时则加入该事务，保留其隔离级别和回滚语义。命令事件追加要求调用方提供已有事务。MySQL 中，调用方若使用 `REPEATABLE_READ`，清空操作仍可能持有范围锁并延迟其他会话写入；需要避免这种竞争时，应为外层事务选择 `READ_COMMITTED`。
 
 若 SQL 提交后原生导出游标确认失败，命令仍返回成功，服务会记录待重试的确认。存储恢复后，定时导出修复会重放不可变事件并推进游标。
+
+## 一次性会话运行历史清理（仅 240）
+
+`agentscope-service/deploy/purge-session-runtime-history-postgresql.sql` 只在 **240 测试环境**清空完整会话运行域：Java 事件、outbox、fence、执行 scope、sequence、identity 和导出源表；Go 的 Session、Turn、invocation 与 `session_events` 表；投影 checkpoint 与 source receipt；`rt.dp_kv` 中的 journal namespace；以及 cursor / 序号状态。账号、Agent、应用、凭据、Vault 等非会话定义均保留。`rt.dp_kv` 是通用 KV，绝不整表清空：所有删除都带显式 tenant 与 namespace 允许清单。
+
+该脚本**不会**由应用启动或普通升级自动调用。运维手动用 `psql` 执行，并提供 `-v purge_db`、`-v cp_tenant` 和 `-v dp_tenant`，顺序如下：
+
+1. 记录清理前 outbox、`session_events`、`rt.dp_kv` 的规模（脚本 STEP 0），然后停止 SDK 入口和全部 Java、Go 写入者。
+2. 备份数据库、卷和密钥，并确认目标主机、数据库与 schema 仅为 240。
+3. 在该备份恢复出的副本上演练脚本；先按 240 schema 核对表、namespace、tenant 与外键允许清单。
+4. 在维护窗口执行脚本，随后核对残留数据、非会话 sentinel（含应用凭据）、schema 完整性和定义表行数。
+5. 重启组件，执行新建会话并完整生成一轮消息的烟雾测试。
+
+性能基线从清理后的空运行域开始，不要将清理前规模或旧会话混入后续测量。清理不能按会话逐条撤销：只有在停写的库上整体恢复维护窗口备份才能回退，且不得把旧备份恢复到已经产生新会话的在线库。
+
+## 投影观测（240 压测）
+
+Go 控制面对每次 `projectPublicSession` 输出一条 `public session projection` 结构化样本，包含 `session_id`（仅保留前 8 位）、`duration_ms`、`lock_wait_ms`、`hold_ms`、Go journal 重放字段（`journal_pages`、`journal_full_pages`、`journal_empty_pages`、`journal_events`、`journal_page_latency_ms`）和 Java `/events` 追赶字段（`java_requests`、`java_events`、`java_full_pages`、`java_empty_pages`、`java_page_latency_ms`）。只有满 500 条的 Java 追赶页计入 `java_full_pages`；原生 100 条页只计入 `java_requests` 与 `java_events`。
+
+`public session snapshot` 与 `public session events request` 样本带 `duration_ms` 和 `status`（500 比例由 `status` 计算），`public session event stream first frame` 带 `first_frame_ms`。失败（status >= 500）、超过 5 秒的慢 snapshot 或首帧、以及满 500 条 Java 追赶页超过 5 个（记为 `slow public session projection`）始终记录；SSE 长连接不会仅因持续时间被标记为慢请求。
+
+全量样本是 V(1) 级别。压测时给控制面加 `--zap-log-level=debug`，不改变常态生产日志级别；`AGENTSCOPE_DEV_LOG=true` 也会启用开发日志。p95 与第二阶段判据必须用完整样本聚合，常态只有 Info 级别的日志不足以得出结论。
 
 ## 恢复
 
