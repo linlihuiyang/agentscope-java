@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"strings"
 	"sync"
 	"time"
 
@@ -86,6 +87,7 @@ type projectorEntry struct {
 	timerGen   uint64
 	failures   int
 	trigger    string
+	coalesced  int // triggers merged into the pending run before it starts
 
 	// Sync
 	started uint64
@@ -94,7 +96,6 @@ type projectorEntry struct {
 	// subscribers
 	notify      chan struct{}
 	subscribers int
-	live        bool
 	liveUntil   time.Time
 
 	lastSuccess time.Time
@@ -257,8 +258,27 @@ func (p *sessionProjector) markDirtyLocked(e *projectorEntry, trigger string) {
 	if !e.dirty {
 		e.dirty = true
 		e.dirtySince = time.Now()
+	} else {
+		// This trigger arrived while a run was already pending, so it is
+		// coalesced into that run (§7 "被合并的触发次数").
+		e.coalesced++
 	}
-	e.trigger = trigger
+	e.trigger = mergeTrigger(e.trigger, trigger)
+}
+
+// mergeTrigger keeps all distinct sources of a pending run so the observation
+// log can show them combined (§7 "可取多个合并值").
+func mergeTrigger(existing, next string) string {
+	if next == "" || existing == next {
+		return existing
+	}
+	if existing == "" {
+		return next
+	}
+	if strings.Contains(existing, next) {
+		return existing
+	}
+	return existing + "+" + next
 }
 
 func (p *sessionProjector) scheduleLocked(e *projectorEntry) {
@@ -367,11 +387,18 @@ func (p *sessionProjector) runner(e *projectorEntry) {
 		if !e.dirtySince.IsZero() {
 			oldestDirtyAge = started.Sub(e.dirtySince)
 		}
+		sinceLastSuccess := time.Duration(0)
+		if !e.lastSuccess.IsZero() {
+			sinceLastSuccess = started.Sub(e.lastSuccess)
+		}
 		e.dirty = false
 		e.dirtySince = time.Time{}
 		runID := e.started + 1
 		e.started = runID
 		trigger := e.trigger
+		coalesced := e.coalesced
+		e.trigger = ""
+		e.coalesced = 0
 		p.mu.Unlock()
 
 		var err error
@@ -389,7 +416,6 @@ func (p *sessionProjector) runner(e *projectorEntry) {
 
 		now := time.Now()
 		p.mu.Lock()
-		coalesced := 0
 		for w := range e.waiters {
 			if w.target <= runID {
 				select {
@@ -397,8 +423,6 @@ func (p *sessionProjector) runner(e *projectorEntry) {
 				default:
 				}
 				delete(e.waiters, w)
-			} else {
-				coalesced++
 			}
 		}
 		closed := p.closedFlag
@@ -437,12 +461,12 @@ func (p *sessionProjector) runner(e *projectorEntry) {
 		p.mu.Unlock()
 
 		if !closed {
-			logProjectionRun(e.tenant, e.id, runID, trigger, err, now.Sub(started), failures, oldestDirtyAge, coalesced)
+			logProjectionRun(e.tenant, e.id, runID, trigger, err, now.Sub(started), failures, oldestDirtyAge, sinceLastSuccess, coalesced)
 		}
 	}
 }
 
-func logProjectionRun(tenant string, id uuid.UUID, runID uint64, trigger string, err error, duration time.Duration, failures int, oldestDirtyAge time.Duration, coalesced int) {
+func logProjectionRun(tenant string, id uuid.UUID, runID uint64, trigger string, err error, duration time.Duration, failures int, oldestDirtyAge time.Duration, sinceLastSuccess time.Duration, coalesced int) {
 	ok := err == nil
 	fields := []any{
 		"session_id", maskSessionID(id.String()),
@@ -452,10 +476,11 @@ func logProjectionRun(tenant string, id uuid.UUID, runID uint64, trigger string,
 		"ok", ok,
 		"consecutive_failures", failures,
 		"oldest_dirty_age_ms", oldestDirtyAge.Milliseconds(),
+		"since_last_success_ms", sinceLastSuccess.Milliseconds(),
 		"coalesced", coalesced,
 	}
 	logger := log.Log.WithName("session-projection")
-	if !ok || duration > 5*time.Second || oldestDirtyAge > 30*time.Second {
+	if !ok || duration > 5*time.Second || oldestDirtyAge > 30*time.Second || sinceLastSuccess > 30*time.Second {
 		if !ok {
 			fields = append(fields, "error", err.Error())
 		}

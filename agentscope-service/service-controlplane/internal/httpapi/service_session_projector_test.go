@@ -389,3 +389,39 @@ func TestProjectorJanitorReclaimsIdleEntry(t *testing.T) {
 	release()
 	waitEntryGone(t, h.p, id)
 }
+
+// §7 observability: triggers are merged and every trigger that arrives while a
+// run is pending counts as coalesced (not Sync waiters with a later target).
+func TestProjectorMergesTriggersAndCountsCoalesced(t *testing.T) {
+	if got := mergeTrigger("kick", "sync"); got != "kick+sync" {
+		t.Fatalf("mergeTrigger(kick,sync) = %q", got)
+	}
+	if got := mergeTrigger("kick+sync", "kick"); got != "kick+sync" {
+		t.Fatalf("mergeTrigger must dedupe: got %q", got)
+	}
+
+	gate := make(chan struct{})
+	h := newProjHarness(t, withProjResult(func(n int) (bool, error) {
+		if n == 1 {
+			<-gate // keep the first run in flight so triggers coalesce
+		}
+		return false, nil
+	}))
+	id := uuid.New()
+	h.p.Kick("t", id)
+	h.waitCalls(t, 1) // first run in flight
+	h.p.Kick("t", id) // schedules the next run (dirty was cleared at run start)
+	h.p.Kick("t", id) // coalesced into that pending run
+
+	h.p.mu.Lock()
+	e := h.p.entries[id]
+	trigger, coalesced := e.trigger, e.coalesced
+	h.p.mu.Unlock()
+	if trigger != "kick" {
+		t.Fatalf("trigger = %q, want kick", trigger)
+	}
+	if coalesced != 1 {
+		t.Fatalf("coalesced = %d, want 1", coalesced)
+	}
+	close(gate)
+}
