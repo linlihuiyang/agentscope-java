@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -45,14 +46,33 @@ func (s *Server) projectPublicSession(ctx context.Context, v *sessionapi.Session
 			return err
 		}
 		managed := s.publicSessionIsManaged(contract)
+		// The native mapping only grows, so one snapshot per pass is enough for
+		// every per-Turn projection below instead of rebuilding it per Turn.
+		var projection *managedProjection
+		managedReady := false
+		prepareManaged := func() (*managedProjection, error) {
+			if !managedReady {
+				managedReady = true
+				projection, err = s.prepareManagedProjection(ctx, v, contract)
+				if err != nil {
+					return nil, err
+				}
+			}
+			return projection, nil
+		}
 		for offset := 0; ; offset += 100 {
 			turns, err := s.store.Endpoints().ListInvocations(ctx, store.EndpointInvocationFilter{EndpointID: v.ID, Limit: 100, Offset: offset, OldestFirst: true})
 			if err != nil {
 				return err
 			}
 			for _, inv := range turns {
-				if _, err = s.refreshServiceInvocation(ctx, inv.ID); err != nil {
-					return err
+				// A terminal Turn never changes again (refreshServiceInvocation
+				// returns immediately for terminal status), so only live Turns
+				// pay the refresh round trip.
+				if !serviceapi.Terminal(inv.Status) {
+					if _, err = s.refreshServiceInvocation(ctx, inv.ID); err != nil {
+						return err
+					}
 				}
 				if err = s.projectServiceInvocation(ctx, inv.ID); err != nil {
 					return err
@@ -60,7 +80,11 @@ func (s *Server) projectPublicSession(ctx context.Context, v *sessionapi.Session
 				// Commit native resources before a public terminal Turn event, so a
 				// completion notification never overtakes its messages or artifacts.
 				if managed {
-					if err = s.projectPublicManagedEvents(ctx, v, contract); err != nil {
+					mp, e := prepareManaged()
+					if e != nil {
+						return e
+					}
+					if err = s.projectPublicManagedEvents(ctx, v, mp); err != nil {
 						return err
 					}
 				}
@@ -83,6 +107,7 @@ func (s *Server) projectPublicSession(ctx context.Context, v *sessionapi.Session
 					if e != nil {
 						return e
 					}
+					batch := make([]serviceapi.BatchEvent, 0, len(events))
 					for _, event := range events {
 						if managed && !strings.HasPrefix(event.Type, "invocation.") && !strings.HasPrefix(event.Type, "command.") {
 							continue
@@ -92,9 +117,10 @@ func (s *Server) projectPublicSession(ctx context.Context, v *sessionapi.Session
 							data[k] = value
 						}
 						data["turn_id"] = inv.ID.String()
-						if _, e = j.Append(ctx, inv.ID.String()+":"+event.ID, event.Type, data); e != nil {
-							return e
-						}
+						batch = append(batch, serviceapi.BatchEvent{Source: inv.ID.String() + ":" + event.ID, Type: event.Type, Data: data})
+					}
+					if _, e = j.AppendBatch(ctx, batch); e != nil {
+						return e
 					}
 					raw, _ := json.Marshal(next)
 					if _, e = s.store.KV().Put(ctx, v.Tenant, path, inv.ID.String(), raw); e != nil {
@@ -108,7 +134,11 @@ func (s *Server) projectPublicSession(ctx context.Context, v *sessionapi.Session
 			}
 			if len(turns) < 100 {
 				if managed {
-					return s.projectPublicManagedEvents(ctx, v, contract)
+					mp, e := prepareManaged()
+					if e != nil {
+						return e
+					}
+					return s.projectPublicManagedEvents(ctx, v, mp)
 				}
 				return nil
 			}
@@ -237,6 +267,11 @@ func (s *Server) servePublicSessionEvents(c *gin.Context, stream bool) {
 	if !ok {
 		return
 	}
+	// Full-history projection can take tens of seconds on large transcripts;
+	// WriteTimeout is an absolute deadline from request start, so clear it to
+	// match the runtime stream (agent_endpoint_handler.go). Clients bound the
+	// wait with their own read timeouts (SDK 60s, gateway 1h).
+	_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Time{})
 	after := serviceAfter(c)
 	if _, err := serviceapi.Position(v.ID, after); err != nil {
 		c.JSON(400, ErrorResponse{Error: "invalid Session cursor"})
