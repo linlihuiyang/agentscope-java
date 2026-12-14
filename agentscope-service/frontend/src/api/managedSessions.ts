@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import { randomId } from '@/lib/randomId';
 import { getToken } from './auth';
 import { authHeaders, readApiError } from './http';
 
@@ -95,7 +96,7 @@ export function agentTaskDetailPath(ref: AgentTaskSessionRef): string {
 export async function createManagedSession(req: CreateManagedSessionRequest): Promise<ManagedSession> {
   const res = await fetch('/api/v1/agent-sessions', {
     method: 'POST',
-    headers: { ...authHeaders(), 'Idempotency-Key': crypto.randomUUID() },
+    headers: { ...authHeaders(), 'Idempotency-Key': randomId() },
     body: JSON.stringify(req),
   });
   if (!res.ok) throw await readApiError(res, 'Failed to create session');

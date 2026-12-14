@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import { randomId } from "@/lib/randomId";
 import { useState } from "react";
 import { Check, ListChecks, Pencil, Plus, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -37,7 +38,7 @@ export function IssueAcceptanceEditor({ value, busy, onSave }: {
     try { await onSave(next); complete?.(); } catch { /* The page displays the mutation error. */ }
   };
   const add = () => {
-    if (draft.trim()) void save({ ...criteria, checklist: [...checklist, { id: crypto.randomUUID(), text: draft.trim(), required: true, satisfied: false }] }, () => setDraft(""));
+    if (draft.trim()) void save({ ...criteria, checklist: [...checklist, { id: randomId(), text: draft.trim(), required: true, satisfied: false }] }, () => setDraft(""));
   };
 
   return <section className="border-t border-slate-200 pt-5" aria-label="Acceptance criteria">

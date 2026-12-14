@@ -35,7 +35,9 @@ import io.agentscope.builder.web.toolbus.ToolConfirmationMiddleware;
 import io.agentscope.builder.web.toolbus.ToolEventBus;
 import io.agentscope.builder.web.toolbus.ToolNotificationMiddleware;
 import io.agentscope.builder.web.workspace.SharedWorkspacePaths;
+import io.agentscope.core.model.AttributedModel;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ModelRegistry;
 import io.agentscope.core.permission.PermissionBehavior;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionMode;
@@ -55,6 +57,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Lazy;
@@ -91,8 +94,38 @@ public class HarnessAgentBuildService {
     /** Prefix for locally-built data-plane agent instance ids. */
     private static final String DP_AGENT_PREFIX = "dpa-";
 
+    /**
+     * Characters that {@code AgentBase#normalizeAgentId} rejects. The assembled id is handed to
+     * {@code HarnessAgent.Builder#agentId}, which requires a single safe path/namespace segment.
+     */
+    private static final Pattern AGENT_ID_UNSAFE_CHARS = Pattern.compile("[^A-Za-z0-9._-]");
+
     public static String sessionLogAgentId(ManagedSessionDto session) {
-        return DP_AGENT_PREFIX + session.ownerId() + "-" + session.agentId() + "-" + session.id();
+        return DP_AGENT_PREFIX
+                + agentIdSegment(session.ownerId())
+                + "-"
+                + agentIdSegment(session.agentId())
+                + "-"
+                + agentIdSegment(session.id());
+    }
+
+    /**
+     * Replaces characters outside the agent id alphabet with {@code -}.
+     *
+     * <p>Control-plane owner ids are namespaced ({@code namespace:default}) and the session id can
+     * carry its own prefix, but {@link io.agentscope.core.agent.AgentBase#normalizeAgentId} only
+     * accepts {@code [A-Za-z0-9._-]}: the id is used as a filesystem namespace key, so a colon is
+     * not an option (it is invalid in Windows paths too). Mapping the separator keeps the owner,
+     * agent and session parts readable and distinct, and leaves an already valid id untouched.
+     */
+    private static String agentIdSegment(String value) {
+        return value == null ? "" : AGENT_ID_UNSAFE_CHARS.matcher(value).replaceAll("-");
+    }
+
+    static Model resolveModel(String modelName, String modelConfigRef, Model defaultModel) {
+        if (modelName == null || modelName.isBlank()) return defaultModel;
+        Model resolved = ModelRegistry.resolve(modelName);
+        return new AttributedModel(resolved, resolved.getProvider(), modelConfigRef);
     }
 
     private static final String COLLABORATION_MCP_NAME = "controlplane-collaboration";
@@ -340,6 +373,7 @@ public class HarnessAgentBuildService {
         String description = snapshot.description();
         String sysPrompt = snapshot.system();
         String modelName = snapshot.model();
+        String modelConfigRef = snapshot.modelConfigRef();
         Integer maxIters = snapshot.maxIters();
         var skillRepos = snapshot.skillRepositories();
         var contextPolicy = ContextPolicy.defaults();
@@ -366,6 +400,7 @@ public class HarnessAgentBuildService {
             }
             if (overrides.get("model") instanceof String s) {
                 modelName = s;
+                modelConfigRef = null;
             }
             if (overrides.get("maxIters") instanceof Number n) {
                 maxIters = n.intValue();
@@ -392,10 +427,9 @@ public class HarnessAgentBuildService {
             b.maxIters(maxIters);
         }
         // Model: prefer per-agent override, fall back to the data-plane default model.
-        if (modelName != null && !modelName.isBlank()) {
-            b.model(modelName);
-        } else if (model != null) {
-            b.model(model);
+        Model selectedModel = resolveModel(modelName, modelConfigRef, model);
+        if (selectedModel != null) {
+            b.model(selectedModel);
         }
         b.workspace(workspace);
         b.stateStore(agentStateStore);

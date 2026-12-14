@@ -12,3 +12,8 @@ package-lock.json
 
 # Repository-only implementation plans; validated separately from published guides.
 jev/**
+
+# Repository-only product requirements, designs, and implementation plans.
+domains/**
+exec-plans/**
+PLANS.md

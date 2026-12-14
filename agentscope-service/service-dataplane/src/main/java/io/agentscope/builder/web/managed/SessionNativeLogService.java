@@ -32,7 +32,10 @@ import io.agentscope.core.session.SessionLog;
 import io.agentscope.core.session.SessionLogExporter;
 import io.agentscope.core.session.SessionLogStore;
 import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -57,6 +60,43 @@ public class SessionNativeLogService {
     private final DeletedSessionRegistry deleted;
     private int page;
     private static final Logger LOG = LoggerFactory.getLogger(SessionNativeLogService.class);
+
+    /** Public assistant item facts used to detect a duplicate final revision before append. */
+    private record FinalAssistantSnapshot(Object content, Object status) {}
+
+    private static boolean hasNonEmptyText(Object content) {
+        if (!(content instanceof List<?> blocks)) return false;
+        for (Object block : blocks) {
+            if (block instanceof Map<?, ?> item
+                    && "text".equals(item.get("type"))
+                    && item.get("text") != null
+                    && !String.valueOf(item.get("text")).isEmpty()) return true;
+        }
+        return false;
+    }
+
+    private static String assistantCompletionKey(Map<String, Object> payload) {
+        Object value = payload.get("item");
+        if (!(value instanceof Map<?, ?> item)
+                || !"assistant".equalsIgnoreCase(String.valueOf(item.get("role")))) return null;
+        Object messageId = item.get("message_id");
+        if (messageId == null) return null;
+        return payload.get("turn_id") + "|" + messageId;
+    }
+
+    private static FinalAssistantSnapshot assistantCompletionSnapshot(Map<String, Object> payload) {
+        Map<?, ?> item = (Map<?, ?>) payload.get("item");
+        return new FinalAssistantSnapshot(item.get("content"), item.get("status"));
+    }
+
+    /** Look up the prior assistant item among already committed public events (cross-sink). */
+    private FinalAssistantSnapshot findCommittedAssistant(String session, String key) {
+        for (SessionEventDto event : events.list(session, List.of("item.completed"))) {
+            if (key.equals(assistantCompletionKey(event.payload())))
+                return assistantCompletionSnapshot(event.payload());
+        }
+        return null;
+    }
 
     public SessionNativeLogService(
             SessionLogStore store,
@@ -150,26 +190,62 @@ public class SessionNativeLogService {
     }
 
     public void register(ManagedSessionDto session) {
-        if (sources.existsById(session.id())) return;
+        if (sources.existsById(session.id())) {
+            sources.findById(session.id())
+                    .ifPresent(
+                            source -> {
+                                boolean changed = false;
+                                if (source.parentSessionId == null
+                                        && source.agentDefinitionRef == null) {
+                                    source.agentDefinitionRef =
+                                            escapeDefinitionSegment(session.agentId());
+                                    changed = true;
+                                }
+                                if (source.parentSessionId == null
+                                        && source.agentDefinitionVersion == null
+                                        && session.agentVersion() != null) {
+                                    source.agentDefinitionVersion =
+                                            String.valueOf(session.agentVersion());
+                                    changed = true;
+                                }
+                                if (changed) sources.save(source);
+                            });
+            return;
+        }
         var source = new SessionExportSourceEntity();
         source.sessionId = session.id();
         source.userId = session.ownerId();
         source.agentId = HarnessAgentBuildService.sessionLogAgentId(session);
+        source.agentDefinitionRef = escapeDefinitionSegment(session.agentId());
+        source.agentDefinitionVersion =
+                session.agentVersion() == null ? null : String.valueOf(session.agentVersion());
         sources.save(source);
     }
 
     public SessionExportSink sink(String session) {
-        boolean child =
-                sources.findById(session)
-                        .map(source -> source.parentSessionId != null)
-                        .orElse(false);
+        var source = sources.findById(session).orElse(null);
+        boolean child = source != null && source.parentSessionId != null;
+        var attribution = new LinkedHashMap<String, Object>();
+        attribution.put("session_id", session);
+        attribution.put("execution_node_id", session);
+        if (source != null) {
+            if (source.agentDefinitionRef != null)
+                attribution.put("agent_definition_ref", source.agentDefinitionRef);
+            if (source.agentDefinitionVersion != null)
+                attribution.put("agent_definition_version", source.agentDefinitionVersion);
+            attribution.put("root_session_id", rootSessionId(source));
+            if (source.parentSessionId != null) {
+                attribution.put("parent_execution_node_id", source.parentSessionId);
+            }
+        }
+        var committed = new HashMap<String, FinalAssistantSnapshot>();
         return new SessionExportSink() {
             public String name() {
                 return "agentscope-service-public-v1";
             }
 
             public void accept(SessionEvent event) {
-                var projected = CommittedSessionEventProjector.project(event);
+                var projected = CommittedSessionEventProjector.project(event, attribution);
                 if (child
                         && Set.of(
                                         "turn/start",
@@ -198,6 +274,18 @@ public class SessionNativeLogService {
                                                     "source",
                                                     Map.of("native_event_id", event.eventId()))));
                 }
+                if (event.type().equals("turn/output")
+                        && projected.isPresent()
+                        && projected.get().type().equals("item.completed")) {
+                    Map<String, Object> payload = projected.get().payload();
+                    String key = assistantCompletionKey(payload);
+                    FinalAssistantSnapshot current = assistantCompletionSnapshot(payload);
+                    if (key != null && hasNonEmptyText(current.content())) {
+                        FinalAssistantSnapshot prior = committed.get(key);
+                        if (prior == null) prior = findCommittedAssistant(session, key);
+                        if (current.equals(prior)) return;
+                    }
+                }
                 projected.ifPresent(
                         p -> {
                             if (child)
@@ -214,9 +302,26 @@ public class SessionNativeLogService {
                                                 : outbox.scopeForRun(
                                                                 session, event.executionRunId())
                                                         .forNativeFact());
+                            if (event.type().equals("message/assistant")
+                                    && p.type().equals("item.completed")) {
+                                String key = assistantCompletionKey(p.payload());
+                                if (key != null)
+                                    committed.put(key, assistantCompletionSnapshot(p.payload()));
+                            }
                         });
             }
         };
+    }
+
+    private String rootSessionId(SessionExportSourceEntity source) {
+        var visited = new HashSet<String>();
+        var current = source;
+        while (current.parentSessionId != null) {
+            if (!visited.add(current.sessionId)) return "unattributed";
+            current = sources.findById(current.parentSessionId).orElse(null);
+            if (current == null) return "unattributed";
+        }
+        return visited.add(current.sessionId) ? current.sessionId : "unattributed";
     }
 
     public SessionLog open(ManagedSessionDto session) {
@@ -247,15 +352,21 @@ public class SessionNativeLogService {
 
     /** Resolve only descendants recorded in the owner's native logs, never arbitrary session IDs. */
     public Map<String, SessionLog> descendants(ManagedSessionDto parent) {
+        record PendingNode(String sessionId, SessionLog log, String definitionRef) {}
         var result = new LinkedHashMap<String, SessionLog>();
-        var pending = new ArrayDeque<SessionLog>();
-        pending.add(open(parent));
+        var pending = new ArrayDeque<PendingNode>();
+        pending.add(
+                new PendingNode(
+                        parent.id(), open(parent), escapeDefinitionSegment(parent.agentId())));
+        String definitionVersion =
+                parent.agentVersion() == null ? null : String.valueOf(parent.agentVersion());
         while (!pending.isEmpty()) {
-            var log = pending.removeFirst();
-            for (var event : log.scan(0, log.head().seq())) {
+            var node = pending.removeFirst();
+            for (var event : node.log().scan(0, node.log().head().seq())) {
                 if (!event.type().equals("subagent/spawned")) continue;
                 String id = (String) event.data().get("childSessionId");
                 String agent = (String) event.data().get("childLogAgentId");
+                String childDefinition = (String) event.data().get("childAgentId");
                 if (id == null || agent == null || id.equals(parent.id()) || result.containsKey(id))
                     continue;
                 if (result.size() >= 256)
@@ -270,7 +381,14 @@ public class SessionNativeLogService {
                 source.sessionId = id;
                 source.userId = parent.ownerId();
                 source.agentId = agent;
-                source.parentSessionId = parent.id();
+                source.parentSessionId = node.sessionId();
+                String definitionRef =
+                        node.definitionRef()
+                                + "/"
+                                + escapeDefinitionSegment(
+                                        childDefinition == null ? agent : childDefinition);
+                source.agentDefinitionRef = definitionRef;
+                source.agentDefinitionVersion = definitionVersion;
                 sources.save(source);
                 var child =
                         store.open(
@@ -280,11 +398,15 @@ public class SessionNativeLogService {
                                         .sessionId(id)
                                         .build());
                 result.put(id, child);
-                pending.add(child);
+                pending.add(new PendingNode(id, child, definitionRef));
                 refresh(id);
             }
         }
         return result;
+    }
+
+    private static String escapeDefinitionSegment(String value) {
+        return value.replace("~", "~0").replace("/", "~1");
     }
 
     public void refreshDescendant(ManagedSessionDto parent, String child) {

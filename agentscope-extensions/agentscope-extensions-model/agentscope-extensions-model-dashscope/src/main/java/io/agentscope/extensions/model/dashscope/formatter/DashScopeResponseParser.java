@@ -33,8 +33,10 @@ import io.agentscope.extensions.model.dashscope.dto.DashScopeUsage;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -100,6 +102,17 @@ public class DashScopeResponseParser {
             if (u != null) {
                 DashScopeUsage.OutputTokensDetails outputTokensDetails = u.getOutputTokensDetails();
                 DashScopeUsage.PromptTokensDetails promptTokensDetails = u.getPromptTokensDetails();
+                Set<String> reportedFields = new HashSet<>();
+                if (u.getInputTokens() != null) reportedFields.add(ChatUsage.INPUT_TOKENS);
+                if (u.getOutputTokens() != null) reportedFields.add(ChatUsage.OUTPUT_TOKENS);
+                if (promptTokensDetails != null && promptTokensDetails.getCachedTokens() != null)
+                    reportedFields.add(ChatUsage.CACHED_TOKENS);
+                if (promptTokensDetails != null
+                        && promptTokensDetails.getCacheCreationInputTokens() != null)
+                    reportedFields.add(ChatUsage.CACHE_CREATION_TOKENS);
+                if (outputTokensDetails != null && outputTokensDetails.getReasoningTokens() != null)
+                    reportedFields.add(ChatUsage.REASONING_TOKENS);
+                reportedFields.add(ChatUsage.TIME);
                 usage =
                         ChatUsage.builder()
                                 .inputTokens(u.getInputTokens() != null ? u.getInputTokens() : 0)
@@ -126,6 +139,7 @@ public class DashScopeResponseParser {
                                 .time(
                                         Duration.between(startTime, Instant.now()).toMillis()
                                                 / 1000.0)
+                                .reportedFields(reportedFields)
                                 .build();
             }
 

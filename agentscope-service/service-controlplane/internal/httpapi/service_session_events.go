@@ -307,6 +307,11 @@ func (s *Server) servePublicSessionEvents(c *gin.Context, stream bool) {
 	if !ok {
 		return
 	}
+	// Full-history projection can take tens of seconds on large transcripts;
+	// WriteTimeout is an absolute deadline from request start, so clear it to
+	// match the runtime stream (agent_endpoint_handler.go). Clients bound the
+	// wait with their own read timeouts (SDK 60s, gateway 1h).
+	_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Time{})
 	after := serviceAfter(c)
 	if _, err := serviceapi.Position(v.ID, after); err != nil {
 		c.JSON(400, ErrorResponse{Error: "invalid Session cursor"})

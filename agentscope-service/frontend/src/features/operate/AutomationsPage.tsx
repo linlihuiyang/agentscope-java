@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import { randomId } from "@/lib/randomId";
 import { useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -121,7 +122,7 @@ export default function AutomationsPage() {
     }) => {
       let token = operationKeys.current.get(key);
       if (!token) {
-        token = crypto.randomUUID();
+        token = randomId();
         operationKeys.current.set(key, token);
       }
       const value = await fn(token);

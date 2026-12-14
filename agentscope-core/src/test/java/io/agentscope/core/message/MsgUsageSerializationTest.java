@@ -16,12 +16,15 @@
 package io.agentscope.core.message;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.util.JsonUtils;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class MsgUsageSerializationTest {
@@ -133,7 +136,9 @@ class MsgUsageSerializationTest {
                                 "reasoningTokens",
                                 20,
                                 "toolUsePromptTokens",
-                                15));
+                                15,
+                                "reportedFields",
+                                java.util.List.of("inputTokens", "outputTokens", "cachedTokens")));
         Msg msg =
                 Msg.builder()
                         .name("assistant")
@@ -151,12 +156,56 @@ class MsgUsageSerializationTest {
         assertEquals(10, usage.getCacheCreationTokens());
         assertEquals(20, usage.getReasoningTokens());
         assertEquals(15, usage.getToolUsePromptTokens());
+        assertEquals(
+                Set.of("inputTokens", "outputTokens", "cachedTokens"), usage.getReportedFields());
     }
 
     @Test
     void cachedTokensDefaultsToZeroForLegacyConstructor() {
         ChatUsage usage = new ChatUsage(100, 50, 1.5);
         assertEquals(0, usage.getCachedTokens());
+    }
+
+    @Test
+    void reportedFieldsRoundTripViaJson() {
+        ChatUsage usage =
+                ChatUsage.builder()
+                        .inputTokens(100)
+                        .outputTokens(50)
+                        .cachedTokens(0)
+                        .reportedFields(Set.of("inputTokens", "outputTokens", "cachedTokens"))
+                        .build();
+
+        assertTrue(usage.isFieldReported("cachedTokens"));
+        assertFalse(usage.isFieldReported("reasoningTokens"));
+
+        String json = JsonUtils.getJsonCodec().toJson(usage);
+        ChatUsage deserialized = JsonUtils.getJsonCodec().fromJson(json, ChatUsage.class);
+
+        assertEquals(
+                Set.of("inputTokens", "outputTokens", "cachedTokens"),
+                deserialized.getReportedFields());
+        assertTrue(deserialized.isFieldReported("cachedTokens"));
+        assertFalse(deserialized.isFieldReported("cacheCreationTokens"));
+    }
+
+    @Test
+    void legacyUsageOnlyAssumesBaseFieldsWereReported() {
+        ChatUsage usage = new ChatUsage(100, 50, 1.5);
+
+        assertTrue(usage.isFieldReported("inputTokens"));
+        assertTrue(usage.isFieldReported("outputTokens"));
+        assertTrue(usage.isFieldReported("time"));
+        assertFalse(usage.isFieldReported("cachedTokens"));
+        assertNull(usage.getReportedFields());
+    }
+
+    @Test
+    void explicitEmptyReportingMetadataDoesNotAssumeBaseFields() {
+        ChatUsage usage = ChatUsage.builder().reportedFields(Set.of()).build();
+
+        assertFalse(usage.isFieldReported("inputTokens"));
+        assertFalse(usage.isFieldReported("outputTokens"));
     }
 
     @Test

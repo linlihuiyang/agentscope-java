@@ -60,6 +60,7 @@ import (
 	_ "github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/store/postgres"
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/taskauth"
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/tracing"
+	usageobservability "github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/usage"
 	buildversion "github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/version"
 )
 
@@ -665,6 +666,9 @@ func main() {
 		Interval: 15 * time.Second,
 	}).Run(ctx)
 	logger.Info("data plane self-registration poller started")
+
+	go usageobservability.NewProjector(runtimeStore).Run(ctx, logger.WithName("usage-projector"))
+	logger.Info("usage projector started")
 
 	go func() {
 		worker := &controller.RuntimeControlSweeper{

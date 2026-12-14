@@ -44,3 +44,37 @@ func TestAttemptUsageAndMergeUsage(t *testing.T) {
 		t.Fatalf("explicit usage did not win: %s", explicit)
 	}
 }
+
+func TestUsageFactReportedFieldsJSONRoundTrip(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		input    string
+		wantNil  bool
+		wantJSON string
+	}{
+		{name: "legacy missing", input: `{}`, wantNil: true, wantJSON: `null`},
+		{name: "null", input: `{"reportedFields":null}`, wantNil: true, wantJSON: `null`},
+		{name: "explicit empty", input: `{"reportedFields":[]}`, wantJSON: `[]`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var fact UsageFact
+			if err := json.Unmarshal([]byte(test.input), &fact); err != nil {
+				t.Fatal(err)
+			}
+			if (fact.ReportedFields == nil) != test.wantNil {
+				t.Fatalf("unexpected reportedFields after unmarshal: %#v", fact.ReportedFields)
+			}
+			raw, err := json.Marshal(fact)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var object map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &object); err != nil {
+				t.Fatal(err)
+			}
+			if got := object["reportedFields"]; string(got) != test.wantJSON {
+				t.Fatalf("reportedFields JSON = %s, want %s", got, test.wantJSON)
+			}
+		})
+	}
+}

@@ -15,9 +15,11 @@
  */
 package io.agentscope.core.model;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -48,10 +50,15 @@ class ModelRegistryTest {
     }
 
     @Test
-    void resolve_namedInstance_returnsRegistered() {
+    void resolve_namedInstance_returnsRegisteredWithoutGuessingMetadata() {
         Model m = new StubModel("x");
-        ModelRegistry.register("my-model", m);
-        assertSame(m, ModelRegistry.resolve("my-model"));
+        ModelRegistry.register("openai:my-model", m);
+
+        Model resolved = ModelRegistry.resolve("openai:my-model");
+
+        assertSame(m, resolved);
+        assertNull(resolved.getProvider());
+        assertNull(resolved.getModelConfigRef());
     }
 
     @Test
@@ -247,10 +254,15 @@ class ModelRegistryTest {
     }
 
     @Test
-    void registerFactory_userFactory_resolvesMatchingPattern() {
+    void registerFactory_userFactory_resolvesMatchingPatternWithoutGuessingMetadata() {
         Model custom = new StubModel("custom-openai");
         ModelRegistry.registerFactory("openai:(.+)", id -> custom);
-        assertSame(custom, ModelRegistry.resolve("openai:anything"));
+
+        Model resolved = ModelRegistry.resolve("openai:anything");
+
+        assertSame(custom, resolved);
+        assertNull(resolved.getProvider());
+        assertNull(resolved.getModelConfigRef());
     }
 
     @Test
@@ -280,10 +292,19 @@ class ModelRegistryTest {
     }
 
     @Test
-    void resolve_spiProvider_returnsModel() {
+    void resolve_spiProvider_attachesTrustedMetadataAndPreservesModelCapabilities() {
         Model model = ModelRegistry.resolve("fake-spi:alpha");
-        assertInstanceOf(StubModel.class, model);
+
+        assertInstanceOf(AttributedModel.class, model);
+        assertEquals("fake-spi", model.getProvider());
+        assertNull(model.getModelConfigRef());
         assertTrue(model.getModelName().contains("fake-spi:alpha"));
+        assertTrue(model.supportsNativeStructuredOutput());
+        assertFalse(model.supportsNativeStructuredOutputWithTools());
+        assertEquals(32_768, model.getContextWindowSize());
+        assertEquals(
+                "spi-fake-spi:alpha",
+                model.stream(List.of(), List.of(), null).blockFirst().getId());
     }
 
     @Test
@@ -417,12 +438,27 @@ class ModelRegistryTest {
         @Override
         public Flux<ChatResponse> stream(
                 List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
-            return Flux.empty();
+            return Flux.just(ChatResponse.builder().id(name).build());
         }
 
         @Override
         public String getModelName() {
             return name;
+        }
+
+        @Override
+        public boolean supportsNativeStructuredOutput() {
+            return true;
+        }
+
+        @Override
+        public boolean supportsNativeStructuredOutputWithTools() {
+            return false;
+        }
+
+        @Override
+        public int getContextWindowSize() {
+            return 32_768;
         }
     }
 }

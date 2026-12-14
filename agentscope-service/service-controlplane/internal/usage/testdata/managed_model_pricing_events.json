@@ -1,0 +1,105 @@
+[ {
+  "id" : "default_bean-0",
+  "scenario" : "default_bean",
+  "type" : "model.started",
+  "createdAt" : 1000,
+  "payload" : {
+    "schema_version" : 1,
+    "turn_id" : "turn-default_bean",
+    "run_id" : "run-default_bean",
+    "model_call_id" : "default_bean-call",
+    "model" : "qwen-max",
+    "status" : "in_progress",
+    "provider" : "dashscope",
+    "started_at" : 1000,
+    "session_id" : "default_bean",
+    "root_session_id" : "default_bean",
+    "execution_node_id" : "default_bean",
+    "agent_definition_ref" : "agent-default_bean"
+  }
+}, {
+  "id" : "default_bean-1",
+  "scenario" : "default_bean",
+  "type" : "usage.recorded",
+  "createdAt" : 2000,
+  "payload" : {
+    "schema_version" : 1,
+    "turn_id" : "turn-default_bean",
+    "run_id" : "run-default_bean",
+    "model_call_id" : "default_bean-call",
+    "model" : "qwen-max",
+    "status" : "completed",
+    "provider" : "dashscope",
+    "started_at" : 1000,
+    "ended_at" : 2000,
+    "session_id" : "default_bean",
+    "root_session_id" : "default_bean",
+    "execution_node_id" : "default_bean",
+    "agent_definition_ref" : "agent-default_bean",
+    "item_id" : "item-default_bean",
+    "usage" : {
+      "inputTokens" : 1000000,
+      "outputTokens" : 500000,
+      "cachedTokens" : 0,
+      "cacheCreationTokens" : 0,
+      "reasoningTokens" : 0,
+      "toolUsePromptTokens" : 0,
+      "time" : 0,
+      "reportedFields" : [ "cacheCreationTokens", "cachedTokens", "inputTokens", "outputTokens", "time" ],
+      "totalTokens" : 1500000
+    },
+    "scope" : "session_only"
+  }
+}, {
+  "id" : "managed_spi-0",
+  "scenario" : "managed_spi",
+  "type" : "model.started",
+  "createdAt" : 1000,
+  "payload" : {
+    "schema_version" : 1,
+    "turn_id" : "turn-managed_spi",
+    "run_id" : "run-managed_spi",
+    "model_call_id" : "managed_spi-call",
+    "model" : "qwen-max",
+    "status" : "in_progress",
+    "provider" : "fixture-spi",
+    "started_at" : 1000,
+    "session_id" : "managed_spi",
+    "root_session_id" : "managed_spi",
+    "execution_node_id" : "managed_spi",
+    "agent_definition_ref" : "agent-managed_spi"
+  }
+}, {
+  "id" : "managed_spi-1",
+  "scenario" : "managed_spi",
+  "type" : "usage.recorded",
+  "createdAt" : 2000,
+  "payload" : {
+    "schema_version" : 1,
+    "turn_id" : "turn-managed_spi",
+    "run_id" : "run-managed_spi",
+    "model_call_id" : "managed_spi-call",
+    "model" : "qwen-max",
+    "status" : "completed",
+    "provider" : "fixture-spi",
+    "started_at" : 1000,
+    "ended_at" : 2000,
+    "session_id" : "managed_spi",
+    "root_session_id" : "managed_spi",
+    "execution_node_id" : "managed_spi",
+    "agent_definition_ref" : "agent-managed_spi",
+    "item_id" : "item-managed_spi",
+    "usage" : {
+      "inputTokens" : 1000000,
+      "outputTokens" : 500000,
+      "cachedTokens" : 0,
+      "cacheCreationTokens" : 0,
+      "reasoningTokens" : 0,
+      "toolUsePromptTokens" : 0,
+      "time" : 0,
+      "reportedFields" : [ "cacheCreationTokens", "cachedTokens", "inputTokens", "outputTokens", "time" ],
+      "totalTokens" : 1500000
+    },
+    "scope" : "session_only"
+  }
+} ]

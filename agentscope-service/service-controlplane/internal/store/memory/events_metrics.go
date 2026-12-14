@@ -53,6 +53,36 @@ func (r *eventRepo) Append(_ context.Context, event *store.SessionEvent) error {
 	return nil
 }
 
+func (r *eventRepo) LatestEventID(_ context.Context) (int64, error) {
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+	if len(r.s.events) == 0 {
+		return 0, nil
+	}
+	return r.s.events[len(r.s.events)-1].ID, nil
+}
+
+func (r *eventRepo) ListAfterID(_ context.Context, afterID int64, limit int) ([]*store.SessionEvent, error) {
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+	if limit <= 0 {
+		limit = 100
+	}
+	out := make([]*store.SessionEvent, 0, limit)
+	for i := range r.s.events {
+		event := r.s.events[i]
+		if event.ID <= afterID {
+			continue
+		}
+		copy := event
+		out = append(out, &copy)
+		if len(out) == limit {
+			break
+		}
+	}
+	return out, nil
+}
+
 func (r *eventRepo) List(_ context.Context, sessionFK uuid.UUID, opts ...store.EventOption) ([]*store.SessionEvent, error) {
 	o := store.ResolveEventOptions(opts)
 	r.s.mu.RLock()

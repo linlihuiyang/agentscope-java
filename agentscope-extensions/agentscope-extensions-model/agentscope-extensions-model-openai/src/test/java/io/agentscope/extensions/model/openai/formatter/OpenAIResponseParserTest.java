@@ -16,6 +16,7 @@
 package io.agentscope.extensions.model.openai.formatter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -191,6 +192,9 @@ class OpenAIResponseParserTest {
         assertNotNull(result.getUsage());
         assertEquals(0, result.getUsage().getInputTokens());
         assertEquals(20, result.getUsage().getOutputTokens());
+        assertFalse(result.getUsage().isFieldReported("inputTokens"));
+        assertTrue(result.getUsage().isFieldReported("outputTokens"));
+        assertFalse(result.getUsage().isFieldReported("cachedTokens"));
     }
 
     @Test

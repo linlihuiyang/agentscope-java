@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.openai.models.responses.Response;
 import io.agentscope.core.model.ChatUsage;
@@ -81,6 +82,9 @@ class ResponsesHelperTest {
         assertEquals(15, usage.getReasoningTokens());
         assertEquals(0, usage.getToolUsePromptTokens());
         assertEquals(150, usage.getTotalTokens());
+        assertTrue(usage.isFieldReported("cachedTokens"));
+        assertTrue(usage.isFieldReported("cacheCreationTokens"));
+        assertTrue(usage.isFieldReported("reasoningTokens"));
     }
 
     @Test

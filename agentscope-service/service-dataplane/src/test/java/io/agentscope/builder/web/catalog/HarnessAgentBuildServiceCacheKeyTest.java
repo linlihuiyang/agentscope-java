@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.agentscope.builder.web.managed.ManagedSessionDto;
 import io.agentscope.builder.web.managed.SessionAgentBuildSpec;
+import io.agentscope.core.agent.AgentBase;
 import io.agentscope.core.permission.PermissionBehavior;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionEngine;
@@ -58,6 +59,43 @@ class HarnessAgentBuildServiceCacheKeyTest {
                 0L,
                 0L,
                 null);
+    }
+
+    @Test
+    void sessionLogAgentIdIsValidForNamespacedOwnerIds() {
+        ManagedSessionDto namespaced =
+                new ManagedSessionDto(
+                        "sess_21d8a017c5d1",
+                        "namespace:default:mine",
+                        "0103fbc8-8908-4977-853f-b2c5af07732c",
+                        "namespace:default:mine",
+                        1,
+                        "latest",
+                        null,
+                        "env-1",
+                        null,
+                        null,
+                        null,
+                        null,
+                        "idle",
+                        null,
+                        0L,
+                        0L,
+                        null);
+
+        String agentId = HarnessAgentBuildService.sessionLogAgentId(namespaced);
+
+        assertThat(agentId)
+                .isEqualTo(
+                        "dpa-namespace-default-mine-0103fbc8-8908-4977-853f-b2c5af07732c"
+                                + "-sess_21d8a017c5d1")
+                .matches("[A-Za-z0-9._-]+");
+        // HarnessAgent.Builder#agentId validates through AgentBase.normalizeAgentId; the raw
+        // colon-containing owner id used to fail every namespaced managed session before the
+        // first model call.
+        assertThat(AgentBase.normalizeAgentId(agentId)).isEqualTo(agentId);
+        assertThat(HarnessAgentBuildService.sessionLogAgentId(session("sess_1", null)))
+                .isEqualTo("dpa-owner-1-bbb-sess_1");
     }
 
     @Test

@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/store"
@@ -34,9 +35,29 @@ type eventRepo struct {
 
 const sessionEventNotifyChannel = "controlplane_session_events"
 
+type advisoryExec interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func lockUsageProjector(ctx context.Context, conn advisoryExec) error {
+	_, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, advisorySessionKey(store.UsageProjectorSessionLockKey))
+	if err != nil {
+		return fmt.Errorf("postgres events lock usage projector: %w", err)
+	}
+	return nil
+}
+
 func (r *eventRepo) Append(ctx context.Context, event *store.SessionEvent) error {
 	if event.OccurredAt.IsZero() {
 		event.OccurredAt = time.Now().UTC()
+	}
+	lockConn, err := pgx.ConnectConfig(ctx, r.pool.Config().ConnConfig.Copy())
+	if err != nil {
+		return fmt.Errorf("postgres events lock usage projector: %w", err)
+	}
+	defer lockConn.Close(context.Background())
+	if err := lockUsageProjector(ctx, lockConn); err != nil {
+		return err
 	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -171,6 +192,21 @@ func (r *eventRepo) List(ctx context.Context, sessionFK uuid.UUID, opts ...store
 		q += fmt.Sprintf(" OFFSET $%d", len(args))
 	}
 	return r.scanEvents(ctx, q, args)
+}
+
+func (r *eventRepo) LatestEventID(ctx context.Context) (int64, error) {
+	var id int64
+	err := r.pool.QueryRow(ctx, `SELECT COALESCE(MAX(id), 0) FROM session_events`).Scan(&id)
+	return id, err
+}
+
+func (r *eventRepo) ListAfterID(ctx context.Context, afterID int64, limit int) ([]*store.SessionEvent, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	return r.scanEvents(ctx, `SELECT id, session_fk, seq, event_type, role, content, tool_name, tool_input,
+		tool_output, tokens_in, tokens_out, duration_ms, framework_meta, occurred_at
+		FROM session_events WHERE id>$1 ORDER BY id LIMIT $2`, []any{afterID, limit})
 }
 
 func (r *eventRepo) scanEvents(ctx context.Context, q string, args []any) ([]*store.SessionEvent, error) {

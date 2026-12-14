@@ -1,3 +1,4 @@
+import { randomId } from '@/lib/randomId';
 import { useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
@@ -25,7 +26,7 @@ export function SessionUsageCard({ targetType, targetRef, targetName, revisionId
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const pending = useRef<{ body: string; key: string }>();
-  const sessionKey = useRef(crypto.randomUUID());
+  const sessionKey = useRef(randomId());
   const target = useMemo<SessionTarget>(() => ({ type: targetType, id: targetRef, ...(revisionId ? { revisionId } : {}) }), [targetType, targetRef, revisionId]);
   const headers = useMemo(() => () => ({ ...authHeaders(), ...(apiKey ? { 'X-API-Key': apiKey } : {}) }), [apiKey]);
   const client = useMemo(() => new ServiceClient(session, '', headers), [session, headers]);
@@ -49,7 +50,7 @@ export function SessionUsageCard({ targetType, targetRef, targetName, revisionId
         id = (await response.json() as { id: string }).id; setSession(id); rememberSession(id);
       }
       const body = JSON.stringify(input);
-      if (pending.current?.body !== body) pending.current = { body, key: crypto.randomUUID() };
+      if (pending.current?.body !== body) pending.current = { body, key: randomId() };
       const result = await new ServiceClient(id, '', headers).submit(input, pending.current.key);
       setTurn(result.id); rememberSession(id, result.id); pending.current = undefined;
     });
@@ -69,7 +70,7 @@ export function SessionUsageCard({ targetType, targetRef, targetName, revisionId
       {!!apiKey && !session && <Button size="sm" variant="outline" onClick={() => void navigator.clipboard.writeText(apiKey)}>Copy API key</Button>}
       <details><summary className="cursor-pointer text-sm font-semibold">API example</summary><pre className="mt-2 overflow-auto rounded border p-3 text-xs">{sample}</pre></details>
       <label className="block space-y-1 text-sm"><span>{targetType === 'workflow' ? 'Workflow input JSON' : 'Task message'}</span><textarea className="min-h-24 w-full rounded border p-3" value={message} onChange={e => setMessage(e.target.value)} /></label>
-      <div className="flex items-center gap-3"><Button disabled={busy || !message.trim()} onClick={() => void run()}>{session ? 'Submit next Turn' : 'Create Session and submit'}</Button>{session && <Button variant="outline" disabled={busy} onClick={() => { setSession(''); setTurn(''); rememberSession(''); sessionKey.current = crypto.randomUUID(); pending.current = undefined; }}>New Session</Button>}</div>
+      <div className="flex items-center gap-3"><Button disabled={busy || !message.trim()} onClick={() => void run()}>{session ? 'Submit next Turn' : 'Create Session and submit'}</Button>{session && <Button variant="outline" disabled={busy} onClick={() => { setSession(''); setTurn(''); rememberSession(''); sessionKey.current = randomId(); pending.current = undefined; }}>New Session</Button>}</div>
       {session && <p className="text-xs text-muted-foreground">Session: <code>{session}</code></p>}
       {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
       {turn && <ServiceTurnPanel client={client} humanClient={humanClient} turnId={turn} />}

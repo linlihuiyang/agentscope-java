@@ -16,6 +16,7 @@
 package io.agentscope.extensions.model.dashscope.formatter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -236,6 +237,10 @@ class DashScopeResponseParserTest {
         assertEquals(20, chatResponse.getUsage().getReasoningTokens());
         assertEquals(8, chatResponse.getUsage().getCacheCreationTokens());
         assertEquals(0, chatResponse.getUsage().getToolUsePromptTokens());
+        assertTrue(chatResponse.getUsage().isFieldReported("cachedTokens"));
+        assertTrue(chatResponse.getUsage().isFieldReported("cacheCreationTokens"));
+        assertTrue(chatResponse.getUsage().isFieldReported("reasoningTokens"));
+        assertFalse(chatResponse.getUsage().isFieldReported("toolUsePromptTokens"));
     }
 
     @Test

@@ -40,6 +40,22 @@ public interface Model {
     String getModelName();
 
     /**
+     * Returns the trusted provider identifier, or {@code null} when the provider is unknown.
+     * Implementations must not infer this value from the model name.
+     */
+    default String getProvider() {
+        return null;
+    }
+
+    /**
+     * Returns the immutable model configuration reference, or {@code null} when the model was not
+     * created from a versioned configuration.
+     */
+    default String getModelConfigRef() {
+        return null;
+    }
+
+    /**
      * Whether this model supports native structured output ({@code response_format} with
      * {@code json_schema}). When {@code true}, the agent can pass the output schema directly
      * to the model via {@link GenerateOptions#getResponseFormat()} instead of injecting a

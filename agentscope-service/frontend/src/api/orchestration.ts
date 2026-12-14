@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import { randomId } from '@/lib/randomId';
 import { api } from '@/lib/apiClient';
 
 export type RunState = 'planned'|'running'|'waiting'|'paused'|'cancelling'|'cancelled'|'succeeded'|'partial_succeeded'|'failed';
@@ -41,8 +42,8 @@ export function normalizeRunGraph(graph: RunGraph): RunGraph { return {...graph,
 export const getRunGraph=async(id:string)=>normalizeRunGraph(await api.get<RunGraph>(`/api/v1/orchestration-runs/${id}/graph`));
 export const listRunEvents=(id:string)=>api.get<{events:RunEvent[]}>(`/api/v1/orchestration-runs/${id}/events?limit=500`);
 export const mutateRun=(id:string,action:'pause'|'resume'|'cancel')=>api.post<{run:OrchestrationRun}>(`/api/v1/orchestration-runs/${id}/${action}`,{});
-export const rerunRun=(id:string)=>api.post<{run:OrchestrationRun}>(`/api/v1/orchestration-runs/${id}/rerun`,{idempotencyKey:crypto.randomUUID()});
-export const signalRun=(id:string,name:string,payload:unknown)=>api.post<void>(`/api/v1/orchestration-runs/${id}/signals/${encodeURIComponent(name)}`,{idempotencyKey:crypto.randomUUID(),payload});
+export const rerunRun=(id:string)=>api.post<{run:OrchestrationRun}>(`/api/v1/orchestration-runs/${id}/rerun`,{idempotencyKey:randomId()});
+export const signalRun=(id:string,name:string,payload:unknown)=>api.post<void>(`/api/v1/orchestration-runs/${id}/signals/${encodeURIComponent(name)}`,{idempotencyKey:randomId(),payload});
 export const listAttempts=(tenant:string,namespace:string,taskId?:string)=>api.get<{attempts:ExecutionAttempt[]}>(`/api/v1/execution-attempts${q({tenant,namespace,taskId})}`);
 export const listWorkflowRuns=(tenant:string,namespace:string,definitionId:string,offset=0)=>api.get<{runs:OrchestrationRun[]}>(`/api/v1/orchestration-runs${q({tenant,namespace,definitionId,offset:String(offset),limit:'100'})}`);
 export const listWorkflowPage=(tenant:string,namespace:string,offset=0,archived=false)=>api.get<{definitions:OrchestrationDefinition[]}>(`/api/v1/orchestration-definitions${q({tenant,namespace,offset:String(offset),limit:'21',archived:String(archived)})}`);

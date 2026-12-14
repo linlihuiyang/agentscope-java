@@ -591,6 +591,11 @@ public final class SessionRecorder {
 
     public Mono<Void> prepareModel(
             ModelCallInput input, String callId, String purpose, AgentState state) {
+        return prepareModel(input, callId, purpose, state, System.currentTimeMillis());
+    }
+
+    public Mono<Void> prepareModel(
+            ModelCallInput input, String callId, String purpose, AgentState state, long startedAt) {
         return Mono.defer(
                 () -> {
                     synchronized (this) {
@@ -603,9 +608,18 @@ public final class SessionRecorder {
                         payload.put("tools", input.tools());
                         payload.put("options", input.options());
                         append("request/prepared", payload);
-                        append(
-                                "model/dispatch",
-                                Map.of("modelCallId", callId, "attemptId", callId));
+                        var dispatch = new LinkedHashMap<String, Object>();
+                        dispatch.put("modelCallId", callId);
+                        dispatch.put("attemptId", callId);
+                        dispatch.put("purpose", purpose);
+                        dispatch.put("model", input.model().getModelName());
+                        dispatch.put("startedAt", startedAt);
+                        dispatch.put("status", "in_progress");
+                        if (input.model().getProvider() != null)
+                            dispatch.put("provider", input.model().getProvider());
+                        if (input.model().getModelConfigRef() != null)
+                            dispatch.put("modelConfigRef", input.model().getModelConfigRef());
+                        append("model/dispatch", dispatch);
                     }
                     return flush();
                 });

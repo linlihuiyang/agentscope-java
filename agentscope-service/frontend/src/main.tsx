@@ -81,6 +81,9 @@ const ApprovalsPage = React.lazy(() => import('./features/approvals/ApprovalsPag
 const AutomationsPage = React.lazy(() => import('./features/operate/AutomationsPage'));
 const DefinitionsPage = React.lazy(() => import('./features/orchestration/DefinitionsPage'));
 const RunsPage = React.lazy(() => import('./features/orchestration/RunsPage'));
+const UsageOverviewPage = React.lazy(() => import('./features/usage/UsageOverviewPage'));
+const AgentUsageTree = React.lazy(() => import('./features/usage/AgentUsageTree'));
+const ModelPricesPage = React.lazy(() => import('./features/usage/ModelPricesPage'));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -202,6 +205,9 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
               <Route path="automations" element={<AutomationsPage />} />
               <Route path="activity" element={<WorkActivityPage />} />
               <Route element={<OperatorAccess />}>
+                <Route path="usage" element={<UsageOverviewPage />} />
+                <Route path="usage/agents/:agentId" element={<AgentUsageTree />} />
+                <Route path="model-prices" element={<ModelPricesPage />} />
                 <Route path="executions" element={<ExecutionsPage />} />
                 <Route path="executions/:runId" element={<RunsPage />} />
                 <Route path="executions/tasks" element={<TasksPage />} />

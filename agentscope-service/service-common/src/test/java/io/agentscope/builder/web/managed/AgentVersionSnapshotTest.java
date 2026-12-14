@@ -60,7 +60,56 @@ class AgentVersionSnapshotTest {
 
         assertThat(snapshot.name()).isEqualTo("demo");
         assertThat(snapshot.model()).isEqualTo("qwen-max");
+        assertThat(snapshot.modelConfigRef()).isNull();
         assertThat(snapshot.maxIters()).isEqualTo(20);
         assertThat(snapshot.tools()).isEmpty();
+    }
+
+    @Test
+    void declarativeModelConfigRefRoundTripsAndOldJsonRemainsCompatible() throws Exception {
+        var restored =
+                mapper.readValue(
+                        "{\"name\":\"declarative\",\"model\":\"chat\","
+                                + "\"modelConfigRef\":\"default/chat-model\"}",
+                        AgentVersionSnapshot.class);
+        var legacy =
+                mapper.readValue(
+                        "{\"name\":\"managed\",\"model\":\"chat\"}", AgentVersionSnapshot.class);
+
+        assertThat(restored.modelConfigRef()).isEqualTo("default/chat-model");
+        assertThat(
+                        mapper.readTree(mapper.writeValueAsString(restored))
+                                .get("modelConfigRef")
+                                .asText())
+                .isEqualTo("default/chat-model");
+        assertThat(legacy.modelConfigRef()).isNull();
+        assertThat(mapper.writeValueAsString(legacy)).doesNotContain("modelConfigRef");
+    }
+
+    @Test
+    void legacyConstructorKeepsManagedModelConfigRefUnknownAndOmitsItFromJson() throws Exception {
+        AgentVersionSnapshot snapshot =
+                new AgentVersionSnapshot(
+                        "managed",
+                        null,
+                        null,
+                        "qwen-max",
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null);
+
+        assertThat(snapshot.modelConfigRef()).isNull();
+        assertThat(mapper.writeValueAsString(snapshot))
+                .contains("\"model\":\"qwen-max\"")
+                .doesNotContain("modelConfigRef");
     }
 }

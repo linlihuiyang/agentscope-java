@@ -37,5 +37,11 @@ public class SessionExportSourceEntity {
     @Column(name = "parent_session_id", length = 64)
     public String parentSessionId;
 
+    @Column(name = "agent_definition_ref", length = 1024)
+    public String agentDefinitionRef;
+
+    @Column(name = "agent_definition_version", length = 64)
+    public String agentDefinitionVersion;
+
     public SessionExportSourceEntity() {}
 }

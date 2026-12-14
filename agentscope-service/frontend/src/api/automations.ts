@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import { randomId } from "@/lib/randomId";
 import { api, apiFetch } from "@/lib/apiClient";
 
 export interface AutomationExecution {
@@ -137,7 +138,7 @@ export const archiveAutomation = (id: string, version: number) =>
   api.delete(`${rulePath(id)}?expectedVersion=${version}`);
 export const triggerAutomation = (
   id: string,
-  key: string = crypto.randomUUID(),
+  key: string = randomId(),
   input?: unknown,
   test = false,
 ) =>

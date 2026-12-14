@@ -16,6 +16,7 @@
 package io.agentscope.extensions.model.ollama.formatter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -337,6 +338,8 @@ class OllamaResponseParserTest {
         assertEquals(0, usage.getToolUsePromptTokens());
         assertEquals(20, usage.getOutputTokens());
         assertEquals(5.0, usage.getTime(), 0.01); // 5 seconds
+        assertTrue(usage.isFieldReported("cachedTokens"));
+        assertFalse(usage.isFieldReported("cacheCreationTokens"));
     }
 
     @Test

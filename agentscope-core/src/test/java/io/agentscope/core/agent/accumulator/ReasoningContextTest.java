@@ -31,6 +31,7 @@ import io.agentscope.core.model.ChatUsage;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -51,7 +52,13 @@ class ReasoningContextTest {
     @Test
     @DisplayName("Should accumulate ChatUsage from single chunk")
     void testSingleChunkUsage() {
-        ChatUsage usage = ChatUsage.builder().inputTokens(100).outputTokens(50).time(1.5).build();
+        ChatUsage usage =
+                ChatUsage.builder()
+                        .inputTokens(100)
+                        .outputTokens(50)
+                        .time(1.5)
+                        .reportedFields(Set.of("inputTokens", "outputTokens", "cachedTokens"))
+                        .build();
 
         ChatResponse chunk =
                 ChatResponse.builder()
@@ -77,6 +84,9 @@ class ReasoningContextTest {
         assertEquals(50, resultUsage.getOutputTokens());
         assertEquals(150, resultUsage.getTotalTokens());
         assertEquals(1.5, resultUsage.getTime(), 0.001);
+        assertEquals(
+                Set.of("inputTokens", "outputTokens", "cachedTokens"),
+                resultUsage.getReportedFields());
     }
 
     @Test

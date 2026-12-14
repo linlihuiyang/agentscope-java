@@ -33,7 +33,11 @@ CREATE TABLE IF NOT EXISTS builder_session_export_source (
     session_id varchar(64) PRIMARY KEY,
     user_id varchar(128) NOT NULL,
     agent_id varchar(512) NOT NULL,
-    parent_session_id varchar(64)
+    parent_session_id varchar(64),
+    agent_definition_ref varchar(1024),
+    agent_definition_version varchar(64)
 );
 ALTER TABLE builder_session_export_source ADD COLUMN IF NOT EXISTS parent_session_id varchar(64);
+ALTER TABLE builder_session_export_source ADD COLUMN IF NOT EXISTS agent_definition_ref varchar(1024);
+ALTER TABLE builder_session_export_source ADD COLUMN IF NOT EXISTS agent_definition_version varchar(64);
 COMMIT;
