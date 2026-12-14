@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -35,7 +36,9 @@ import io.agentscope.core.session.SessionEvent;
 import io.agentscope.core.session.SessionLog;
 import io.agentscope.core.session.SessionLogStore;
 import io.agentscope.core.util.JsonUtils;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -499,5 +502,130 @@ class SessionNativeLogServiceTest {
         return new ManagedSessionDto(
                 id, "owner", agentId, "owner", 7, "latest", null, null, null, null, null, null,
                 "idle", null, 0, 0, null);
+    }
+
+    // ---- duplicate final assistant output regression tests ----
+
+    private static final String DUP_MESSAGE_ID = "dup-msg";
+
+    private static SessionEvent dupEvent(
+            String type, String eventId, long seq, String text, String status) {
+        var message = new LinkedHashMap<String, Object>();
+        message.put("id", DUP_MESSAGE_ID);
+        message.put("role", "assistant");
+        message.put("content", List.of(Map.of("type", "text", "text", text)));
+        var data = new LinkedHashMap<String, Object>();
+        data.put("message", message);
+        if (status != null) data.put("status", status);
+        return new SessionEvent(
+                1,
+                eventId,
+                seq,
+                123L,
+                type,
+                "run",
+                "turn",
+                true,
+                io.agentscope.core.util.JsonUtils.getJsonCodec().toJson(data));
+    }
+
+    private static SessionNativeLogService dupService(SessionEventLog events) {
+        var sources = mock(SessionExportSourceRepository.class);
+        when(sources.findById(anyString())).thenReturn(Optional.empty());
+        var outbox = mock(ManagedEventOutbox.class);
+        when(outbox.scopeForRun(anyString(), anyString())).thenReturn(SessionEventScope.NONE);
+        return new SessionNativeLogService(
+                mock(SessionLogStore.class), events, sources, new DeletedSessionRegistry(), outbox);
+    }
+
+    private static SessionEventLog memoryEvents(List<SessionEventDto> stored) {
+        var events = mock(SessionEventLog.class);
+        when(events.list(anyString(), any()))
+                .thenAnswer(
+                        call -> {
+                            java.util.Collection<String> types = call.getArgument(1);
+                            return stored.stream()
+                                    .filter(
+                                            e ->
+                                                    types == null
+                                                            || types.isEmpty()
+                                                            || types.contains(e.type()))
+                                    .toList();
+                        });
+        doAnswer(
+                        call -> {
+                            String session = call.getArgument(0);
+                            String type = call.getArgument(1);
+                            Map<String, Object> payload = call.getArgument(2);
+                            String eventId = call.getArgument(3);
+                            stored.add(
+                                    new SessionEventDto(
+                                            eventId,
+                                            session,
+                                            stored.size() + 1L,
+                                            type,
+                                            payload,
+                                            null,
+                                            123L));
+                            return null;
+                        })
+                .when(events)
+                .appendIdempotentScoped(anyString(), anyString(), any(), anyString(), any());
+        return events;
+    }
+
+    @Test
+    void identicalFinalAssistantRevisionIsDeduplicated() {
+        var stored = new ArrayList<SessionEventDto>();
+        var sink = dupService(memoryEvents(stored)).sink("s");
+        sink.accept(dupEvent("message/assistant", "e1", 1, "answer", null));
+        sink.accept(dupEvent("turn/output", "e2", 2, "answer", "completed"));
+        assertEquals(1, stored.size());
+        assertEquals("item.completed", stored.get(0).type());
+    }
+
+    @Test
+    void differentTextRevisionKeepsBoth() {
+        var stored = new ArrayList<SessionEventDto>();
+        var sink = dupService(memoryEvents(stored)).sink("s");
+        sink.accept(dupEvent("message/assistant", "e1", 1, "first", null));
+        sink.accept(dupEvent("turn/output", "e2", 2, "final", "completed"));
+        assertEquals(2, stored.size());
+    }
+
+    @Test
+    void emptyFinalOutputIsKept() {
+        var stored = new ArrayList<SessionEventDto>();
+        var sink = dupService(memoryEvents(stored)).sink("s");
+        sink.accept(dupEvent("message/assistant", "e1", 1, "", null));
+        sink.accept(dupEvent("turn/output", "e2", 2, "", "completed"));
+        assertEquals(2, stored.size());
+    }
+
+    @Test
+    void sameTextButIncompleteStatusIsKept() {
+        var stored = new ArrayList<SessionEventDto>();
+        var sink = dupService(memoryEvents(stored)).sink("s");
+        sink.accept(dupEvent("message/assistant", "e1", 1, "answer", null));
+        sink.accept(dupEvent("turn/output", "e2", 2, "answer", "incomplete"));
+        assertEquals(2, stored.size());
+    }
+
+    @Test
+    void dedupSurvivesSinkRecreationBetweenEvents() {
+        var stored = new ArrayList<SessionEventDto>();
+        var service = dupService(memoryEvents(stored));
+        service.sink("s").accept(dupEvent("message/assistant", "e1", 1, "answer", null));
+        service.sink("s").accept(dupEvent("turn/output", "e2", 2, "answer", "completed"));
+        assertEquals(1, stored.size());
+    }
+
+    @Test
+    void isolatedFinalOutputIsKept() {
+        var stored = new ArrayList<SessionEventDto>();
+        dupService(memoryEvents(stored))
+                .sink("s")
+                .accept(dupEvent("turn/output", "e1", 1, "answer", "completed"));
+        assertEquals(1, stored.size());
     }
 }

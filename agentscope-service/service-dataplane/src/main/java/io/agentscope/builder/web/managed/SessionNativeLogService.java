@@ -32,8 +32,10 @@ import io.agentscope.core.session.SessionLog;
 import io.agentscope.core.session.SessionLogExporter;
 import io.agentscope.core.session.SessionLogStore;
 import java.util.ArrayDeque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -44,6 +46,8 @@ import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.server.ResponseStatusException;
 
 /** Repairable committed-fact outbox. This never builds an agent or executes a model/tool. */
@@ -56,6 +60,43 @@ public class SessionNativeLogService {
     private final DeletedSessionRegistry deleted;
     private int page;
     private static final Logger LOG = LoggerFactory.getLogger(SessionNativeLogService.class);
+
+    /** Public assistant item facts used to detect a duplicate final revision before append. */
+    private record FinalAssistantSnapshot(Object content, Object status) {}
+
+    private static boolean hasNonEmptyText(Object content) {
+        if (!(content instanceof List<?> blocks)) return false;
+        for (Object block : blocks) {
+            if (block instanceof Map<?, ?> item
+                    && "text".equals(item.get("type"))
+                    && item.get("text") != null
+                    && !String.valueOf(item.get("text")).isEmpty()) return true;
+        }
+        return false;
+    }
+
+    private static String assistantCompletionKey(Map<String, Object> payload) {
+        Object value = payload.get("item");
+        if (!(value instanceof Map<?, ?> item)
+                || !"assistant".equalsIgnoreCase(String.valueOf(item.get("role")))) return null;
+        Object messageId = item.get("message_id");
+        if (messageId == null) return null;
+        return payload.get("turn_id") + "|" + messageId;
+    }
+
+    private static FinalAssistantSnapshot assistantCompletionSnapshot(Map<String, Object> payload) {
+        Map<?, ?> item = (Map<?, ?>) payload.get("item");
+        return new FinalAssistantSnapshot(item.get("content"), item.get("status"));
+    }
+
+    /** Look up the prior assistant item among already committed public events (cross-sink). */
+    private FinalAssistantSnapshot findCommittedAssistant(String session, String key) {
+        for (SessionEventDto event : events.list(session, List.of("item.completed"))) {
+            if (key.equals(assistantCompletionKey(event.payload())))
+                return assistantCompletionSnapshot(event.payload());
+        }
+        return null;
+    }
 
     public SessionNativeLogService(
             SessionLogStore store,
@@ -197,6 +238,7 @@ public class SessionNativeLogService {
                 attribution.put("parent_execution_node_id", source.parentSessionId);
             }
         }
+        var committed = new HashMap<String, FinalAssistantSnapshot>();
         return new SessionExportSink() {
             public String name() {
                 return "agentscope-service-public-v1";
@@ -232,6 +274,18 @@ public class SessionNativeLogService {
                                                     "source",
                                                     Map.of("native_event_id", event.eventId()))));
                 }
+                if (event.type().equals("turn/output")
+                        && projected.isPresent()
+                        && projected.get().type().equals("item.completed")) {
+                    Map<String, Object> payload = projected.get().payload();
+                    String key = assistantCompletionKey(payload);
+                    FinalAssistantSnapshot current = assistantCompletionSnapshot(payload);
+                    if (key != null && hasNonEmptyText(current.content())) {
+                        FinalAssistantSnapshot prior = committed.get(key);
+                        if (prior == null) prior = findCommittedAssistant(session, key);
+                        if (current.equals(prior)) return;
+                    }
+                }
                 projected.ifPresent(
                         p -> {
                             if (child)
@@ -248,6 +302,12 @@ public class SessionNativeLogService {
                                                 : outbox.scopeForRun(
                                                                 session, event.executionRunId())
                                                         .forNativeFact());
+                            if (event.type().equals("message/assistant")
+                                    && p.type().equals("item.completed")) {
+                                String key = assistantCompletionKey(p.payload());
+                                if (key != null)
+                                    committed.put(key, assistantCompletionSnapshot(p.payload()));
+                            }
                         });
             }
         };
@@ -366,8 +426,41 @@ public class SessionNativeLogService {
         var log =
                 store.open(
                         new SessionKey(source.userId, source.agentId, source.sessionId), context);
-        new SessionLogExporter(log.inbox(), sink(source.sessionId)).drain();
-        new SessionLogExporter(log, sink(source.sessionId)).drain();
+        export(source.sessionId, log.inbox(), sink(source.sessionId));
+        export(source.sessionId, log, sink(source.sessionId));
+    }
+
+    private void export(String session, SessionLog log, SessionExportSink sink) {
+        new SessionLogExporter(log, sink)
+                .drain(
+                        acknowledgement ->
+                                acknowledgeAfterCommit(session, sink.name(), acknowledgement));
+    }
+
+    private void acknowledgeAfterCommit(String session, String sink, Runnable acknowledgement) {
+        if (!TransactionSynchronizationManager.isActualTransactionActive()) {
+            acknowledgement.run();
+            return;
+        }
+        // Event appends join command admission/recovery transactions. A cursor must never
+        // acknowledge SQL events that could still roll back with that enclosing transaction.
+        TransactionSynchronizationManager.registerSynchronization(
+                new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        try {
+                            acknowledgement.run();
+                        } catch (RuntimeException error) {
+                            // SQL is already committed. Keep the cursor available for repair
+                            // without failing the command or skipping later commit callbacks.
+                            LOG.warn(
+                                    "Session {} export cursor for sink {} pending retry: {}",
+                                    session,
+                                    sink,
+                                    error.toString());
+                        }
+                    }
+                });
     }
 
     @Scheduled(fixedDelayString = "${builder.agent-api.export-poll-ms:5000}")
