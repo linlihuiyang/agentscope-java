@@ -461,12 +461,12 @@ func (p *sessionProjector) runner(e *projectorEntry) {
 		p.mu.Unlock()
 
 		if !closed {
-			logProjectionRun(e.tenant, e.id, runID, trigger, err, now.Sub(started), failures, oldestDirtyAge, sinceLastSuccess, coalesced)
+			logProjectionRun(e.id, runID, trigger, err, now.Sub(started), failures, oldestDirtyAge, sinceLastSuccess, coalesced)
 		}
 	}
 }
 
-func logProjectionRun(tenant string, id uuid.UUID, runID uint64, trigger string, err error, duration time.Duration, failures int, oldestDirtyAge time.Duration, sinceLastSuccess time.Duration, coalesced int) {
+func logProjectionRun(id uuid.UUID, runID uint64, trigger string, err error, duration time.Duration, failures int, oldestDirtyAge time.Duration, sinceLastSuccess time.Duration, coalesced int) {
 	ok := err == nil
 	fields := []any{
 		"session_id", maskSessionID(id.String()),

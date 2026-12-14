@@ -40,12 +40,16 @@ type projHarness struct {
 	callCh chan struct{}
 
 	cfg    projectorConfig
-	result func(n int) (bool, error)
+	result func(ctx context.Context, n int) (bool, error)
 }
 
 type projHarnessOpt func(*projHarness)
 
-func withProjResult(fn func(n int) (bool, error)) projHarnessOpt {
+// withProjResult injects a projection result. The fake receives the run ctx
+// (derived from the projector base) so a gate-blocked fake can unblock when the
+// harness cleanup cancels the projector — otherwise a t.Fatal before close(gate)
+// would wedge Wait() in cleanup.
+func withProjResult(fn func(ctx context.Context, n int) (bool, error)) projHarnessOpt {
 	return func(h *projHarness) { h.result = fn }
 }
 
@@ -87,7 +91,7 @@ func newProjHarness(t *testing.T, opts ...projHarnessOpt) *projHarness {
 		}
 		i := int(n.Add(1))
 		if h.result != nil {
-			return h.result(i)
+			return h.result(ctx, i)
 		}
 		return false, nil
 	}
@@ -161,9 +165,12 @@ func waitEntryGone(t *testing.T, p *sessionProjector, id uuid.UUID) {
 // S5: many Kicks during a single run produce exactly one follow-up run.
 func TestProjectorKicksDuringRunCoalesce(t *testing.T) {
 	gate := make(chan struct{})
-	h := newProjHarness(t, withProjResult(func(n int) (bool, error) {
+	h := newProjHarness(t, withProjResult(func(ctx context.Context, n int) (bool, error) {
 		if n == 1 {
-			<-gate // block the first run
+			select {
+			case <-gate:
+			case <-ctx.Done():
+			}
 		}
 		return false, nil
 	}))
@@ -185,7 +192,7 @@ func TestProjectorKicksDuringRunCoalesce(t *testing.T) {
 func TestProjectorBackoffUnderRepeatedKicks(t *testing.T) {
 	h := newProjHarness(t,
 		withProjIntervals(20*time.Millisecond, 80*time.Millisecond, 40*time.Millisecond, 100*time.Millisecond, 10*time.Millisecond),
-		withProjResult(func(n int) (bool, error) {
+		withProjResult(func(_ context.Context, n int) (bool, error) {
 			return false, errors.New("boom")
 		}),
 	)
@@ -224,7 +231,7 @@ func TestProjectorBackoffUnderRepeatedKicks(t *testing.T) {
 func TestProjectorMinIntervalWithLiveAndKick(t *testing.T) {
 	h := newProjHarness(t,
 		withProjIntervals(80*time.Millisecond, 160*time.Millisecond, 120*time.Millisecond, 200*time.Millisecond, 20*time.Millisecond),
-		withProjResult(func(n int) (bool, error) {
+		withProjResult(func(_ context.Context, n int) (bool, error) {
 			return true, nil // live => live renewal while subscribers exist
 		}),
 	)
@@ -250,9 +257,12 @@ func TestProjectorMinIntervalWithLiveAndKick(t *testing.T) {
 // L1: Sync called during a run observes the NEXT run's result.
 func TestProjectorSyncReturnsNextRunResult(t *testing.T) {
 	gate := make(chan struct{})
-	h := newProjHarness(t, withProjResult(func(n int) (bool, error) {
+	h := newProjHarness(t, withProjResult(func(ctx context.Context, n int) (bool, error) {
 		if n == 1 {
-			<-gate
+			select {
+			case <-gate:
+			case <-ctx.Done():
+			}
 			return false, errors.New("first")
 		}
 		return false, errors.New("second")
@@ -282,8 +292,11 @@ func TestProjectorSyncReturnsNextRunResult(t *testing.T) {
 // completing run does not block (buffered delivery + default).
 func TestProjectorSyncTimeoutRemovesWaiter(t *testing.T) {
 	gate := make(chan struct{})
-	h := newProjHarness(t, withProjResult(func(n int) (bool, error) {
-		<-gate
+	h := newProjHarness(t, withProjResult(func(ctx context.Context, n int) (bool, error) {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+		}
 		return false, nil
 	}))
 	id := uuid.New()
@@ -324,8 +337,11 @@ func (h *projHarness) waitWaitersCount(t *testing.T, id uuid.UUID, want int) {
 // L3: canceling base closes all waiters and SSE subscribers; wg drains.
 func TestProjectorCloseNotifiesWaitersAndSubscribers(t *testing.T) {
 	gate := make(chan struct{})
-	h := newProjHarness(t, withProjResult(func(n int) (bool, error) {
-		<-gate
+	h := newProjHarness(t, withProjResult(func(ctx context.Context, n int) (bool, error) {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+		}
 		return false, nil
 	}))
 	id := uuid.New()
@@ -362,9 +378,41 @@ func TestProjectorCloseNotifiesWaitersAndSubscribers(t *testing.T) {
 	}
 }
 
+// Regression: cancel must unblock a gated fake even when its gate is never
+// closed (the t.Fatal-before-close path that used to wedge cleanup Wait()).
+func TestProjectorCancelUnblocksGatedFake(t *testing.T) {
+	entered := make(chan struct{})
+	var once sync.Once
+	gate := make(chan struct{}) // deliberately never closed
+	h := newProjHarness(t, withProjResult(func(ctx context.Context, n int) (bool, error) {
+		once.Do(func() { close(entered) })
+		select {
+		case <-gate:
+		case <-ctx.Done():
+		}
+		return false, nil
+	}))
+	h.p.Kick("t", uuid.New())
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("fake never entered")
+	}
+	// Cancel without closing gate; the run ctx (derived from projector base)
+	// is cancelled, so Wait() must still drain.
+	h.cancel()
+	drained := make(chan struct{})
+	go func() { h.p.Wait(); close(drained) }()
+	select {
+	case <-drained:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Wait hung on gated fake after cancel")
+	}
+}
+
 // L4: a deleted session (errSessionGone) wakes all waiters and drops the entry.
 func TestProjectorSessionGoneWakesWaitersAndDropsEntry(t *testing.T) {
-	h := newProjHarness(t, withProjResult(func(n int) (bool, error) {
+	h := newProjHarness(t, withProjResult(func(_ context.Context, n int) (bool, error) {
 		return false, errSessionGone
 	}))
 	id := uuid.New()
@@ -401,9 +449,12 @@ func TestProjectorMergesTriggersAndCountsCoalesced(t *testing.T) {
 	}
 
 	gate := make(chan struct{})
-	h := newProjHarness(t, withProjResult(func(n int) (bool, error) {
+	h := newProjHarness(t, withProjResult(func(ctx context.Context, n int) (bool, error) {
 		if n == 1 {
-			<-gate // keep the first run in flight so triggers coalesce
+			select {
+			case <-gate: // keep the first run in flight so triggers coalesce
+			case <-ctx.Done():
+			}
 		}
 		return false, nil
 	}))
