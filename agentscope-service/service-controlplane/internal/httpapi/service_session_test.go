@@ -18,6 +18,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -60,6 +61,15 @@ func sessionTestFixture(t *testing.T) (*Server, store.Store, *model.Agent) {
 		t.Fatal(err)
 	}
 	s := NewServer(ServerOptions{Store: st, AuthToken: "console", DefaultTenant: "t", DefaultNamespace: "n", ArtifactProvider: &artifact.LocalProvider{Root: t.TempDir()}})
+	// Exercise the async projection path by default. Bind the projector to a
+	// cancelable child of t.Context() and wait for its goroutines at cleanup so
+	// tests observably cover the new read path and leak nothing.
+	projCtx, projCancel := context.WithCancel(t.Context())
+	s.projector = newSessionProjector(s, projCtx)
+	t.Cleanup(func() {
+		projCancel()
+		s.projector.Wait()
+	})
 	return s, st, a
 }
 func decodeSessionTest(t *testing.T, w *httptest.ResponseRecorder, status int) map[string]any {

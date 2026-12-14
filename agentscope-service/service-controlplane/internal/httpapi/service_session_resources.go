@@ -222,7 +222,16 @@ func (s *Server) publicSessionNativeResource(c *gin.Context) {
 		if c.Request.Method == "GET" {
 			field := strings.TrimPrefix(suffix, "/")
 			if field == "artifacts" || field == "usage" || field == "items" || field == "tools" || field == "required-actions" {
-				if err = s.projectPublicSession(c, v); err != nil {
+				if p := s.sessionProjection(); p != nil {
+					syncCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+					if e := p.Sync(syncCtx, v.Tenant, v.ID); e != nil {
+						// Best-effort catch-up; these fields read journal data and a
+						// cursor, so a temporarily stale view is acceptable.
+						logPublicSessionRead(c, "public session resources sync", c.Param("publicSessionId"),
+							c.Writer.Status(), 5*time.Second, true, "error", e.Error(), "field", field)
+					}
+					cancel()
+				} else if err = s.projectPublicSession(c, v); err != nil {
 					s.writeControlPlaneError(c, err)
 					return
 				}

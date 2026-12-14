@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -225,7 +226,18 @@ func (s *Server) publicSessionSnapshot(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := s.projectPublicSession(c, v); err != nil {
+	if p := s.sessionProjection(); p != nil {
+		syncCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		err := p.Sync(syncCtx, v.Tenant, v.ID)
+		cancel()
+		if err != nil {
+			// Returning 200 with a stale as_of combined with fresh content would
+			// make the SDK subscribe from a mismatched cursor. Fail and let it retry.
+			c.Header("Retry-After", "1")
+			c.JSON(http.StatusServiceUnavailable, ErrorResponse{Error: "session projection unavailable"})
+			return
+		}
+	} else if err := s.projectPublicSession(c, v); err != nil {
 		s.writeControlPlaneError(c, err)
 		return
 	}
@@ -305,7 +317,32 @@ func (s *Server) servePublicSessionEvents(c *gin.Context, stream bool) {
 		c.JSON(400, ErrorResponse{Error: "limit must be 1..1000"})
 		return
 	}
-	if err := s.projectPublicSession(c, v); err != nil {
+	// Projection is off the SSE read path: stream readers subscribe and read the
+	// journal as-is; non-stream readers do a bounded best-effort catch-up. A nil
+	// projector keeps the original synchronous behavior for the few sync-compat
+	// tests and non-HTTP callers that never invoke Start.
+	var wake func() <-chan struct{}
+	var done <-chan struct{}
+	p := s.sessionProjection()
+	if stream {
+		if p != nil {
+			var release func()
+			wake, done, release = p.Subscribe(v.Tenant, v.ID)
+			defer release()
+		} else if err := s.projectPublicSession(c, v); err != nil {
+			s.writeControlPlaneError(c, err)
+			return
+		}
+	} else if p != nil {
+		syncCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		if err := p.Sync(syncCtx, v.Tenant, v.ID); err != nil {
+			// /events returns journal data plus a cursor, so a temporarily stale
+			// view is acceptable; log and continue reading the journal.
+			logPublicSessionRead(c, "public session events sync", c.Param("publicSessionId"),
+				c.Writer.Status(), time.Since(started), true, "error", err.Error())
+		}
+		cancel()
+	} else if err := s.projectPublicSession(c, v); err != nil {
 		s.writeControlPlaneError(c, err)
 		return
 	}
@@ -348,14 +385,29 @@ func (s *Server) servePublicSessionEvents(c *gin.Context, stream bool) {
 		c.Writer.Flush()
 		after = next
 		if !more {
-			select {
-			case <-c.Request.Context().Done():
-				return
-			case <-ticker.C:
+			if p != nil {
+				select {
+				case <-c.Request.Context().Done():
+					return
+				case <-done:
+					return
+				case <-wake():
+				case <-ticker.C:
+				}
+			} else {
+				select {
+				case <-c.Request.Context().Done():
+					return
+				case <-ticker.C:
+				}
 			}
 		}
-		if err = s.projectPublicSession(c, v); err != nil {
-			return
+		if p == nil {
+			// Degraded path (no projector): preserve the original per-loop
+			// synchronous projection for explicit sync-compat tests.
+			if err = s.projectPublicSession(c, v); err != nil {
+				return
+			}
 		}
 		events, next, more, err = j.Events(c, after, limit)
 		if err != nil {
