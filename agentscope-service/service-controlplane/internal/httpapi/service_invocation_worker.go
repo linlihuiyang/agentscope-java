@@ -401,6 +401,13 @@ func (s *Server) sweepServiceInvocation(ctx context.Context, inv *model.Endpoint
 	if err = s.projectServiceInvocation(ctx, inv.ID); err != nil {
 		return err
 	}
+	// Wake the projector so an SSE reader on the public session learns about the
+	// newly projected events without waiting for the next ticker interval.
+	if frozen, e := serviceapi.ReadContract(inv.Contract); e == nil && frozen.PublicSessionID != uuid.Nil {
+		if p := s.sessionProjection(); p != nil {
+			p.Kick(ep.Tenant, frozen.PublicSessionID)
+		}
+	}
 	if err = s.enforceServiceBudget(ctx, inv, ep); err != nil {
 		return err
 	}
@@ -506,7 +513,13 @@ func (s *Server) nextServicePoll(ctx context.Context, id uuid.UUID) (time.Time, 
 					return now, e
 				}
 				// Commit the aggregate before pruning the source Turn journal.
-				if e = s.projectPublicSession(ctx, session); e != nil {
+				// Use the projector barrier (falling back to a direct projection
+				// when no projector is configured) with the worker's own ctx.
+				if p := s.sessionProjection(); p != nil {
+					if e = p.Sync(ctx, ep.Tenant, frozen.PublicSessionID); e != nil {
+						return now, e
+					}
+				} else if e = s.projectPublicSession(ctx, session); e != nil {
 					return now, e
 				}
 			}

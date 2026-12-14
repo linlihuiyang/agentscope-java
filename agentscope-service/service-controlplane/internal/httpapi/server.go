@@ -186,6 +186,7 @@ type Server struct {
 	scopeMode             string
 	defaultTenant         string
 	defaultNamespace      string
+	projector             *sessionProjector
 }
 
 // NewServer creates a new API server.
@@ -1121,9 +1122,15 @@ func (s *Server) kubeAuth(c *gin.Context) {
 	c.Next()
 }
 
+// sessionProjection returns the async projector, falling back to a synchronous
+// projection when no projector is configured (tests that never call Start and
+// other non-HTTP paths). This fallback is not a configuration switch.
+func (s *Server) sessionProjection() *sessionProjector { return s.projector }
+
 // Start begins serving HTTP (or HTTPS when TLS cert/key are configured).
 func (s *Server) Start(ctx context.Context) error {
 	if s.store != nil {
+		s.projector = newSessionProjector(s, ctx)
 		go s.runServiceInvocations(ctx)
 		go s.runPublicSessionWebhooks(ctx)
 	}
