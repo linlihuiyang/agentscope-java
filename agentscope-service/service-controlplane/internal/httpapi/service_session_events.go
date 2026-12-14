@@ -39,7 +39,14 @@ func (s *Server) sessionJournal(v *sessionapi.Session) serviceapi.Journal {
 // Copy committed Turn events into a durable Session log. Each receipt is advanced
 // only after append, so retries and process restarts cannot skip or duplicate events.
 func (s *Server) projectPublicSession(ctx context.Context, v *sessionapi.Session) error {
-	return s.store.WithSessionLock(ctx, "session-projection:"+v.ID.String(), func(ctx context.Context) error {
+	started := time.Now()
+	cost := &projectionCost{}
+	ctx = withProjectionCost(ctx, cost)
+	var lockWait, hold time.Duration
+	err := s.store.WithSessionLock(ctx, "session-projection:"+v.ID.String(), func(ctx context.Context) error {
+		lockWait = time.Since(started)
+		holdStart := time.Now()
+		defer func() { hold = time.Since(holdStart) }()
 		j := s.sessionJournal(v)
 		contract, err := serviceapi.ReadContract(v.Contract)
 		if err != nil {
@@ -103,7 +110,16 @@ func (s *Server) projectPublicSession(ctx context.Context, v *sessionapi.Session
 					return e
 				}
 				for {
-					events, next, more, e := serviceJournal(s.store, &contract.Endpoint, inv).Events(ctx, after, 500)
+					pageStart := time.Now()
+					events, next, more, e := serviceJournal(s.store, &contract.Endpoint, inv).Events(ctx, after, publicEventsPageLimit)
+					cost.journalPageLatency += time.Since(pageStart)
+					cost.journalPages++
+					cost.journalEvents += len(events)
+					if len(events) == 0 {
+						cost.journalEmptyPages++
+					} else if len(events) == publicEventsPageLimit {
+						cost.journalFullPages++
+					}
 					if e != nil {
 						return e
 					}
@@ -144,6 +160,8 @@ func (s *Server) projectPublicSession(ctx context.Context, v *sessionapi.Session
 			}
 		}
 	})
+	cost.log(ctx, v.ID.String(), time.Since(started), lockWait, hold)
+	return err
 }
 
 func publicSessionValue(v *sessionapi.Session, value any) any {
@@ -198,6 +216,12 @@ func sessionSnapshotView(v *sessionapi.Session, snapshot serviceapi.Snapshot) gi
 	return gin.H{"session": v.View(), "as_of": snapshot.AsOf, "items": publicSessionJSON(v, snapshot.Items), "tools": publicSessionJSON(v, snapshot.Tools), "required_actions": publicSessionJSON(v, snapshot.Actions), "steps": publicSessionJSON(v, snapshot.Steps), "artifacts": publicSessionJSON(v, snapshot.Artifacts), "usage": publicSessionJSON(v, snapshot.Usage)}
 }
 func (s *Server) publicSessionSnapshot(c *gin.Context) {
+	started := time.Now()
+	defer func() {
+		elapsed := time.Since(started)
+		logPublicSessionRead(c, "public session snapshot", c.Param("publicSessionId"),
+			c.Writer.Status(), elapsed, elapsed > 5*time.Second)
+	}()
 	v, ok := s.loadPublicSession(c, "read")
 	if !ok {
 		return
@@ -263,6 +287,11 @@ func (s *Server) publicTurnSnapshot(c *gin.Context) {
 func (s *Server) publicSessionEvents(c *gin.Context) { s.servePublicSessionEvents(c, false) }
 func (s *Server) publicSessionStream(c *gin.Context) { s.servePublicSessionEvents(c, true) }
 func (s *Server) servePublicSessionEvents(c *gin.Context, stream bool) {
+	started := time.Now()
+	defer func() {
+		logPublicSessionRead(c, "public session events request", c.Param("publicSessionId"),
+			c.Writer.Status(), time.Since(started), false, "stream", stream)
+	}()
 	v, ok := s.loadPublicSession(c, "read")
 	if !ok {
 		return
@@ -308,9 +337,16 @@ func (s *Server) servePublicSessionEvents(c *gin.Context, stream bool) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	heartbeat := time.Now()
+	firstFrame := true
 	for {
 		for _, e := range events {
 			raw, _ := json.Marshal(publicEventView(v, e))
+			if firstFrame {
+				firstFrame = false
+				elapsed := time.Since(started)
+				logPublicSessionRead(c, "public session event stream first frame", v.ID.String(),
+					200, elapsed, elapsed > 5*time.Second, "first_frame_ms", elapsed.Milliseconds())
+			}
 			if _, err = fmt.Fprintf(c.Writer, "id: %s\nevent: %s\ndata: %s\n\n", e.Cursor, strings.Replace(e.Type, "invocation.", "turn.", 1), raw); err != nil {
 				return
 			}

@@ -20,10 +20,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	model "github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/controlplane/model"
 	serviceapi "github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/invocation"
@@ -186,7 +188,9 @@ func (s *Server) projectPublicManagedEvents(ctx context.Context, v *sessionapi.S
 		return e
 	}
 	for {
-		raw, e := s.product.ManagedServiceRequest(ctx, mp.owner, mp.native, "GET", "/events?limit=500&after="+url.QueryEscape(after), "", nil)
+		pageStart := time.Now()
+		raw, e := s.product.ManagedServiceRequest(ctx, mp.owner, mp.native, "GET", fmt.Sprintf("/events?limit=%d&after=%s", publicEventsPageLimit, url.QueryEscape(after)), "", nil)
+		latency := time.Since(pageStart)
 		if e != nil {
 			return e
 		}
@@ -198,6 +202,7 @@ func (s *Server) projectPublicManagedEvents(ctx context.Context, v *sessionapi.S
 		if e = json.Unmarshal(raw, &page); e != nil {
 			return e
 		}
+		recordJavaEventsPage(ctx, len(page.Data), publicEventsPageLimit, latency)
 		batch := make([]serviceapi.BatchEvent, 0, len(page.Data))
 		for _, event := range page.Data {
 			// Public lifecycle is projected from the durable Turn record. Replaying

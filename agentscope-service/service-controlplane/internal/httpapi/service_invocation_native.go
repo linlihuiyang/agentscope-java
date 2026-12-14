@@ -31,6 +31,8 @@ import (
 	"github.com/google/uuid"
 )
 
+const nativeEventsPageLimit = 100
+
 var errNativeActionNotPending = errors.New("native action is no longer pending")
 
 type serviceNativeTurn struct {
@@ -234,7 +236,9 @@ func (s *Server) projectNativeServiceEvents(ctx context.Context, ep *model.Endpo
 		return err
 	}
 	for {
-		raw, err := s.product.ManagedServiceRequest(ctx, turn.Owner, inv.SessionID, "GET", "/events?limit=100&after="+url.QueryEscape(cursor), "", nil)
+		pageStart := time.Now()
+		raw, err := s.product.ManagedServiceRequest(ctx, turn.Owner, inv.SessionID, "GET", fmt.Sprintf("/events?limit=%d&after=%s", nativeEventsPageLimit, url.QueryEscape(cursor)), "", nil)
+		latency := time.Since(pageStart)
 		if err != nil {
 			return err
 		}
@@ -250,6 +254,7 @@ func (s *Server) projectNativeServiceEvents(ctx context.Context, ep *model.Endpo
 		if err = json.Unmarshal(raw, &page); err != nil {
 			return err
 		}
+		recordJavaEventsPage(ctx, len(page.Data), nativeEventsPageLimit, latency)
 		for _, event := range page.Data {
 			if event.Data["turn_id"] != turn.ID || !publicServiceRuntimeType(event.Type) {
 				continue
