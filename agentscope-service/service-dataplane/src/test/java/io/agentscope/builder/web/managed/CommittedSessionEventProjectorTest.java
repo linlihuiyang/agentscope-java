@@ -149,4 +149,75 @@ class CommittedSessionEventProjectorTest {
         assertFalse(projected.payload().containsKey("tools"));
         assertFalse(projected.payload().containsKey("usage"));
     }
+
+    private static SessionEvent chunkEvent(int seq, String eventId, Map<String, Object> data) {
+        return new SessionEvent(
+                1,
+                eventId,
+                seq,
+                1_000L + seq,
+                "model/chunk",
+                "run-1",
+                "turn-1",
+                false,
+                JsonUtils.getJsonCodec().toJson(data));
+    }
+
+    private static Map<String, Object> reasoningChunk(Object content) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("purpose", "REASONING");
+        data.put("modelCallId", "call-1");
+        data.put("chunk", Map.of("id", "msg-1", "content", content));
+        return data;
+    }
+
+    @Test
+    void emptyPublicContentDeltaIsDropped() {
+        // Empty content array carries no typing or tool-argument progress.
+        assertTrue(
+                CommittedSessionEventProjector.project(
+                                chunkEvent(11, "e-11", reasoningChunk(java.util.List.of())))
+                        .isEmpty());
+        // A chunk whose content is only private thinking also projects to empty public content.
+        assertTrue(
+                CommittedSessionEventProjector.project(
+                                chunkEvent(
+                                        12,
+                                        "e-12",
+                                        reasoningChunk(
+                                                java.util.List.of(
+                                                        Map.of(
+                                                                "type",
+                                                                "thinking",
+                                                                "thinking",
+                                                                "secret")))))
+                        .isEmpty());
+    }
+
+    @Test
+    void nonMapChunkDeltaIsDropped() {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("purpose", "REASONING");
+        data.put("modelCallId", "call-1");
+        data.put("chunk", "a raw text chunk that is not a map");
+        assertTrue(CommittedSessionEventProjector.project(chunkEvent(13, "e-13", data)).isEmpty());
+    }
+
+    @Test
+    void visibleTextDeltaIsStillProjected() {
+        var projected =
+                CommittedSessionEventProjector.project(
+                                chunkEvent(
+                                        14,
+                                        "e-14",
+                                        reasoningChunk(
+                                                java.util.List.of(
+                                                        Map.of("type", "text", "text", "hello")))))
+                        .orElseThrow();
+        assertEquals("item.delta", projected.type());
+        assertEquals(
+                java.util.List.of(Map.of("type", "text", "text", "hello")),
+                projected.payload().get("content"));
+        assertEquals("msg-1", projected.payload().get("message_id"));
+    }
 }

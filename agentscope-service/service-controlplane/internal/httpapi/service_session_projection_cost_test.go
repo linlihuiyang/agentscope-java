@@ -19,6 +19,8 @@ package httpapi
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -124,8 +126,11 @@ func TestPublicSessionProjectionCostEmitsOneAggregatedSample(t *testing.T) {
 			t.Fatalf("projection sample missing %s: %s", field, projection)
 		}
 	}
-	if !strings.Contains(projection, `"journal_full_pages"=1`) {
-		t.Fatalf("expected one full 500-event journal replay page: %s", projection)
+	wantFullPages := seeded / publicEventsPageLimit
+	re := regexp.MustCompile(`"journal_full_pages"=(\d+)`)
+	match := re.FindStringSubmatch(projection)
+	if len(match) != 2 || match[1] != strconv.Itoa(wantFullPages) {
+		t.Fatalf("expected %d full journal replay pages: %s", wantFullPages, projection)
 	}
 	if !strings.Contains(projection, `"java_requests"=0`) {
 		t.Fatalf("no Java /events catch-up expected in this fixture: %s", projection)
@@ -142,7 +147,7 @@ func TestRecordJavaEventsPageAggregatesJavaCatchUp(t *testing.T) {
 	ctx := withProjectionCost(context.Background(), cost)
 	recordJavaEventsPage(ctx, publicEventsPageLimit, publicEventsPageLimit, 20*time.Millisecond)
 	recordJavaEventsPage(ctx, 0, publicEventsPageLimit, 5*time.Millisecond)
-	// A full 100-event native page is not a full 500-event catch-up page.
+	// A full native page is not a full public catch-up page.
 	recordJavaEventsPage(ctx, nativeEventsPageLimit, nativeEventsPageLimit, 10*time.Millisecond)
 	recordJavaEventsPage(context.Background(), 1, publicEventsPageLimit, time.Millisecond)
 	if cost.javaRequests != 3 || cost.javaEvents != publicEventsPageLimit+nativeEventsPageLimit ||

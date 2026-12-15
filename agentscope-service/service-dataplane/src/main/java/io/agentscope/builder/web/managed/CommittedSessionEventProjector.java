@@ -147,8 +147,15 @@ public final class CommittedSessionEventProjector {
                                 "status",
                                 "in_progress"));
             } else if (data.get("chunk") instanceof Map<?, ?> chunk) {
-                payload.put("content", publicContent(chunk.get("content")));
+                var content = publicContent(chunk.get("content"));
+                // Empty public content (thinking-only, empty blocks, etc.) carries no typing or
+                // tool-argument progress; skip it so it is never appended to the event log.
+                if (content.isEmpty()) return Optional.empty();
+                payload.put("content", content);
                 payload.put("message_id", chunk.get("id"));
+            } else {
+                // A non-map chunk cannot carry public content either.
+                return Optional.empty();
             }
         } else if (type.equals("model.started")
                 || type.equals("usage.recorded")

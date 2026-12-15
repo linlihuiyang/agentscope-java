@@ -23,7 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-const publicEventsPageLimit = 500
+const publicEventsPageLimit = 200
 
 // projectionCost aggregates the work of one projectPublicSession call. Journal
 // fields measure the Go invocation-journal replay; java fields measure the
@@ -50,7 +50,7 @@ func withProjectionCost(ctx context.Context, cost *projectionCost) context.Conte
 
 // recordJavaEventsPage attributes one Java /events HTTP catch-up page to the
 // enclosing projectPublicSession call. Calls outside a projection are ignored.
-// Only full 500-event catch-up pages count toward the phase-two warning gate.
+// Only full publicEventsPageLimit catch-up pages count toward the phase-two warning gate.
 func recordJavaEventsPage(ctx context.Context, events, limit int, latency time.Duration) {
 	cost, _ := ctx.Value(projectionCostKey{}).(*projectionCost)
 	if cost == nil {
