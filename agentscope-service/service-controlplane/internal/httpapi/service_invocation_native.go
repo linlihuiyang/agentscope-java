@@ -240,6 +240,7 @@ func (s *Server) projectNativeServiceEvents(ctx context.Context, ep *model.Endpo
 		raw, err := s.product.ManagedServiceRequest(ctx, turn.Owner, inv.SessionID, "GET", fmt.Sprintf("/events?limit=%d&after=%s", nativeEventsPageLimit, url.QueryEscape(cursor)), "", nil)
 		latency := time.Since(pageStart)
 		if err != nil {
+			recordJavaEventsPageFailure(ctx, latency)
 			return err
 		}
 		var page struct {

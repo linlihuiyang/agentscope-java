@@ -40,6 +40,8 @@ type projectionCost struct {
 	javaFullPages      int
 	javaEmptyPages     int
 	javaPageLatency    time.Duration
+	javaFailedRequests int
+	javaFailedLatency  time.Duration
 }
 
 type projectionCostKey struct{}
@@ -65,6 +67,20 @@ func recordJavaEventsPage(ctx context.Context, events, limit int, latency time.D
 	case events == limit && limit >= publicEventsPageLimit:
 		cost.javaFullPages++
 	}
+}
+
+// recordJavaEventsPageFailure records a Java /events request that errored out
+// (typically the 15s client timeout). Such a page is invisible to
+// recordJavaEventsPage because callers return before recording it, which made
+// java_requests/java_page_latency_ms undercount the real catch-up cost. Kept as
+// a separate counter so failures never inflate the full/empty warning gates.
+func recordJavaEventsPageFailure(ctx context.Context, latency time.Duration) {
+	cost, _ := ctx.Value(projectionCostKey{}).(*projectionCost)
+	if cost == nil {
+		return
+	}
+	cost.javaFailedRequests++
+	cost.javaFailedLatency += latency
 }
 
 // maskSessionID keeps instrumentation samples joinable by session without
@@ -94,6 +110,8 @@ func (c *projectionCost) log(ctx context.Context, sessionID string, elapsed, loc
 		"java_full_pages", c.javaFullPages,
 		"java_empty_pages", c.javaEmptyPages,
 		"java_page_latency_ms", c.javaPageLatency.Milliseconds(),
+		"java_failed_requests", c.javaFailedRequests,
+		"java_failed_latency_ms", c.javaFailedLatency.Milliseconds(),
 	}
 	logger := log.FromContext(ctx).WithName("session-projection")
 	if elapsed > 5*time.Second || c.javaFullPages > 5 {

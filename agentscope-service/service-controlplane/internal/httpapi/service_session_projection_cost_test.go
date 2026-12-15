@@ -159,6 +159,25 @@ func TestRecordJavaEventsPageAggregatesJavaCatchUp(t *testing.T) {
 	}
 }
 
+// A Java /events page that times out returns before recordJavaEventsPage, so it
+// is invisible to java_requests/java_page_latency_ms. The failure recorder must
+// surface that cost as its own counter without inflating the warning gates.
+func TestRecordJavaEventsPageFailureIsTrackedSeparately(t *testing.T) {
+	cost := &projectionCost{}
+	ctx := withProjectionCost(context.Background(), cost)
+	recordJavaEventsPageFailure(ctx, 15*time.Second)
+	recordJavaEventsPageFailure(ctx, 5*time.Second)
+	recordJavaEventsPageFailure(context.Background(), time.Second) // no cost in ctx: ignored
+	recordJavaEventsPage(ctx, publicEventsPageLimit, publicEventsPageLimit, 20*time.Millisecond)
+	if cost.javaFailedRequests != 2 || cost.javaFailedLatency != 20*time.Second {
+		t.Fatalf("unexpected failure aggregation: %+v", cost)
+	}
+	// A failed page must not be mistaken for a successful empty/full page.
+	if cost.javaRequests != 1 || cost.javaFullPages != 1 || cost.javaEmptyPages != 0 {
+		t.Fatalf("failed pages inflated the success counters: %+v", cost)
+	}
+}
+
 func TestPublicSessionProjectionCostGateUsesJavaCatchUpPages(t *testing.T) {
 	const sessionID = "12345678-aaaa-bbbb-cccc-123456789abc"
 	if got := maskSessionID(sessionID); got != "12345678…" {

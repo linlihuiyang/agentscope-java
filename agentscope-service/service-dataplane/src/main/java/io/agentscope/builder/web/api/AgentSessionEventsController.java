@@ -30,6 +30,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
@@ -49,6 +51,8 @@ import reactor.core.scheduler.Schedulers;
 @RestController
 @RequestMapping("/api/v1/agent-sessions")
 public final class AgentSessionEventsController {
+    private static final Logger log = LoggerFactory.getLogger(AgentSessionEventsController.class);
+
     private final DataSessionService sessions;
     private final SessionEventLog events;
     private final SessionEventPreviewBus previews;
@@ -116,8 +120,11 @@ public final class AgentSessionEventsController {
         long seq = cursor(id, after);
         return Mono.fromCallable(
                         () -> {
+                            long started = System.nanoTime();
                             sessions.get((String) auth.getPrincipal(), id);
+                            long refreshStart = System.nanoTime();
                             nativeLogs.refresh(id);
+                            long refreshMs = (System.nanoTime() - refreshStart) / 1_000_000;
                             if (seq > events.highWatermark(id))
                                 throw new ResponseStatusException(
                                         HttpStatus.CONFLICT,
@@ -126,7 +133,11 @@ public final class AgentSessionEventsController {
                             long through = events.highWatermark(id);
                             var page = new ArrayList<Map<String, Object>>();
                             long next = seq;
+                            int pageCalls = 0;
+                            int rawRows = 0;
+                            long pageQueryStart = System.nanoTime();
                             while (next < through && page.size() < limit) {
+                                pageCalls++;
                                 var batch =
                                         events.page(
                                                 id,
@@ -137,10 +148,43 @@ public final class AgentSessionEventsController {
                                     next = through;
                                     break;
                                 }
+                                rawRows += batch.size();
                                 for (var event : batch) {
                                     next = event.seq();
                                     if (publicEvent(event)) page.add(envelope(event));
                                 }
+                            }
+                            long pageQueryMs = (System.nanoTime() - pageQueryStart) / 1_000_000;
+                            long totalMs = (System.nanoTime() - started) / 1_000_000;
+                            // Split an /events request into refresh vs paging so a slow catch-up
+                            // can be attributed without changing what is returned. Mirror the
+                            // control-plane convention: slow samples at info, fast at debug.
+                            var timing =
+                                    "events read id={} limit={} total_ms={} refresh_ms={}"
+                                            + " page_query_ms={} page_calls={} raw_rows={}"
+                                            + " public_rows={}";
+                            if (totalMs >= 1000) {
+                                log.info(
+                                        timing,
+                                        id,
+                                        limit,
+                                        totalMs,
+                                        refreshMs,
+                                        pageQueryMs,
+                                        pageCalls,
+                                        rawRows,
+                                        page.size());
+                            } else {
+                                log.debug(
+                                        timing,
+                                        id,
+                                        limit,
+                                        totalMs,
+                                        refreshMs,
+                                        pageQueryMs,
+                                        pageCalls,
+                                        rawRows,
+                                        page.size());
                             }
                             return Map.<String, Object>of(
                                     "data",

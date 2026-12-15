@@ -192,6 +192,7 @@ func (s *Server) projectPublicManagedEvents(ctx context.Context, v *sessionapi.S
 		raw, e := s.product.ManagedServiceRequest(ctx, mp.owner, mp.native, "GET", fmt.Sprintf("/events?limit=%d&after=%s", publicEventsPageLimit, url.QueryEscape(after)), "", nil)
 		latency := time.Since(pageStart)
 		if e != nil {
+			recordJavaEventsPageFailure(ctx, latency)
 			return e
 		}
 		var page struct {
