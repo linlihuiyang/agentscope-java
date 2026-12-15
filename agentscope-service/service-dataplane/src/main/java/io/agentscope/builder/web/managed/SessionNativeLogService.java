@@ -431,8 +431,10 @@ public class SessionNativeLogService {
     }
 
     private void export(String session, SessionLog log, SessionExportSink sink) {
+        // backfill / refresh() / repair() all go through here: acknowledge once per bounded
+        // batch instead of once per native event, cutting cursor-row writes by the batch factor.
         new SessionLogExporter(log, sink)
-                .drain(
+                .drainBatch(
                         acknowledgement ->
                                 acknowledgeAfterCommit(session, sink.name(), acknowledgement));
     }

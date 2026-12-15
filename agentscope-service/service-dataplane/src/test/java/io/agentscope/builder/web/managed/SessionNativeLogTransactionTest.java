@@ -41,6 +41,7 @@ import io.agentscope.core.session.SessionKey;
 import io.agentscope.core.session.SessionLog;
 import io.agentscope.core.session.SessionLogException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -146,6 +147,99 @@ class SessionNativeLogTransactionTest {
     }
 
     @Test
+    void rolledBackBatchExportDiscardsTheWholeBatchAcknowledgement() {
+        var writer = log.acquire("second-writer", Duration.ofMinutes(1));
+        log.commit(
+                writer,
+                "second-commit",
+                1,
+                List.of(
+                        new SessionEvent(
+                                1,
+                                "second-native-event",
+                                2,
+                                2L,
+                                "run/start",
+                                null,
+                                "turn",
+                                true,
+                                "{}")));
+        log.release(writer);
+
+        tx.executeWithoutResult(
+                status -> {
+                    service.refresh("session");
+                    assertThat(log.exportCursor(sink)).isZero();
+                    status.setRollbackOnly();
+                });
+        assertThat(log.exportCursor(sink)).isZero();
+
+        service.refresh("session");
+        assertThat(log.exportCursor(sink)).isEqualTo(2L);
+        for (String eventId : List.of("native-event", "second-native-event")) {
+            verify(events, times(2))
+                    .appendIdempotentScoped(
+                            eq("session"),
+                            eq("run.started"),
+                            anyMap(),
+                            eq(eventId),
+                            eq(SessionEventScope.NONE));
+        }
+    }
+
+    @Test
+    void refreshAndRepairAcknowledgeOncePerBatch() {
+        var writer = log.acquire("bulk-writer", Duration.ofMinutes(1));
+        var bulk = new ArrayList<SessionEvent>();
+        for (long seq = 2; seq <= 250; seq++) {
+            bulk.add(
+                    new SessionEvent(
+                            1, "bulk-" + seq, seq, seq, "run/start", null, "turn", true, "{}"));
+        }
+        log.commit(writer, "bulk", 1, bulk);
+        log.release(writer);
+        var advances = new AtomicInteger();
+        SessionLog countingLog = mock(SessionLog.class, delegatesTo(log));
+        doAnswer(
+                        invocation -> {
+                            advances.incrementAndGet();
+                            log.advanceExportCursor(
+                                    invocation.getArgument(0),
+                                    invocation.getArgument(1),
+                                    invocation.getArgument(2));
+                            return null;
+                        })
+                .when(countingLog)
+                .advanceExportCursor(anyString(), anyLong(), anyLong());
+        var countingService =
+                new SessionNativeLogService(
+                        (key, context) -> countingLog,
+                        events,
+                        sources,
+                        new DeletedSessionRegistry(),
+                        mock(ManagedEventOutbox.class));
+
+        // repair() must drain pending events itself in batches (200 + 50 => 2 ACKs).
+        countingService.repair();
+        assertThat(advances).hasValue(2);
+        assertThat(log.exportCursor(sink)).isEqualTo(250L);
+
+        // refresh() must also batch: another 250 pending events => 2 more ACKs.
+        var moreWriter = log.acquire("more-bulk-writer", Duration.ofMinutes(1));
+        var more = new ArrayList<SessionEvent>();
+        for (long seq = 251; seq <= 500; seq++) {
+            more.add(
+                    new SessionEvent(
+                            1, "more-" + seq, seq, seq, "run/start", null, "turn", true, "{}"));
+        }
+        log.commit(moreWriter, "more-bulk", 250, more);
+        log.release(moreWriter);
+        countingService.refresh("session");
+        assertThat(advances).hasValue(4);
+        assertThat(log.exportCursor(sink)).isEqualTo(500L);
+    }
+
+    @Test
     void failedPostCommitCursorDoesNotFailTheCommandOrSkipEventsBeforeRepair() {
         var writer = log.acquire("writer", Duration.ofMinutes(1));
         log.commit(
@@ -238,14 +332,15 @@ class SessionNativeLogTransactionTest {
             assertThat(jdbc.queryForList("SELECT event_id FROM exported_events", String.class))
                     .containsExactlyInAnyOrder("native-event", "second-native-event");
             assertThat(laterCallback).isTrue();
-            assertThat(cursorAttempts).hasValue(2);
-            // The second ACK must not jump over the first failed ACK even after storage recovers.
+            // Batch mode acknowledges the whole committed prefix once; the single ACK failed
+            // post-commit, so the cursor stays at 0 and the whole batch is replayed on repair.
+            assertThat(cursorAttempts).hasValue(1);
             assertThat(log.exportCursor(sink)).isZero();
 
             failingService.repair();
 
             assertThat(log.exportCursor(sink)).isEqualTo(2L);
-            assertThat(cursorAttempts).hasValue(4);
+            assertThat(cursorAttempts).hasValue(2);
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM exported_events", Integer.class))
                     .isEqualTo(2);
             for (String eventId : List.of("native-event", "second-native-event")) {

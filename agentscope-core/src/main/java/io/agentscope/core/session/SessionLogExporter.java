@@ -22,6 +22,9 @@ public final class SessionLogExporter {
     private final SessionLog log;
     private final SessionExportSink sink;
 
+    /** Maximum native events whose cursor acknowledgement is coalesced in batch mode. */
+    private static final int BATCH_SIZE = 200;
+
     public SessionLogExporter(SessionLog log, SessionExportSink sink) {
         this.log = log;
         this.sink = sink;
@@ -45,5 +48,38 @@ public final class SessionLogExporter {
             acknowledge.accept(() -> log.advanceExportCursor(sink.name(), expected, next));
             cursor = next;
         }
+    }
+
+    /**
+     * Batch-mode export: at most 200 native events share one cursor acknowledgement. The
+     * acknowledgement is handed to the caller only after every event in the batch has been accepted,
+     * so a batch that fails part-way never advances the cursor and the whole batch is replayed (native
+     * event ids make replay idempotent). A trailing batch shorter than 200 is acknowledged as well.
+     * Transactional sinks must still run these acknowledgements after commit and discard them on
+     * rollback.
+     */
+    public synchronized void drainBatch(Consumer<Runnable> acknowledge) {
+        long cursor = log.exportCursor(sink.name());
+        long through = log.head().seq();
+        long batchStart = cursor;
+        long lastSeq = cursor;
+        int inBatch = 0;
+        for (var event : log.scan(cursor, through)) {
+            sink.accept(event);
+            lastSeq = event.seq();
+            if (++inBatch == BATCH_SIZE) {
+                acknowledgeBatch(acknowledge, batchStart, lastSeq);
+                batchStart = lastSeq;
+                inBatch = 0;
+            }
+        }
+        // A trailing batch shorter than BATCH_SIZE must be confirmed too.
+        if (inBatch > 0) {
+            acknowledgeBatch(acknowledge, batchStart, lastSeq);
+        }
+    }
+
+    private void acknowledgeBatch(Consumer<Runnable> acknowledge, long expected, long next) {
+        acknowledge.accept(() -> log.advanceExportCursor(sink.name(), expected, next));
     }
 }
