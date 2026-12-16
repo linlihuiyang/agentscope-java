@@ -17,6 +17,7 @@ package io.agentscope.builder.web.api;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -30,10 +31,14 @@ import io.agentscope.builder.web.managed.SessionEventPreviewBus;
 import io.agentscope.builder.web.managed.SessionNativeLogService;
 import io.agentscope.builder.web.managed.SessionUsageService;
 import io.agentscope.builder.web.managed.service.SessionEventLog;
+import io.agentscope.core.session.SessionLogCursorConflictException;
+import io.agentscope.core.session.SessionLogException;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.springframework.dao.DataRetrievalFailureException;
 import org.springframework.security.core.Authentication;
 
 class AgentSessionEventsControllerTest {
@@ -109,6 +114,55 @@ class AgentSessionEventsControllerTest {
         var usage = (Map<?, ?>) snapshot.get("usage");
         assertThat(usage.get("model_calls")).isEqualTo(1);
         assertThat(usage.get("totals")).isEqualTo(Map.of("inputTokens", 5L));
+    }
+
+    @Test
+    void pollingRefreshCountsBenignConflictSeparatelyFromStorageFailure() {
+        var sessions = mock(DataSessionService.class);
+        var logs = mock(SessionEventLog.class);
+        var nativeLogs = mock(SessionNativeLogService.class);
+        var auth = mock(Authentication.class);
+        when(auth.getPrincipal()).thenReturn("u");
+        when(sessions.get("u", "s")).thenReturn(mock(ManagedSessionDto.class));
+        when(logs.highWatermark("s")).thenReturn(0L);
+        var registry = new SimpleMeterRegistry();
+        var api =
+                new AgentSessionEventsController(
+                        sessions,
+                        logs,
+                        mock(SessionEventPreviewBus.class),
+                        nativeLogs,
+                        mock(AgentSessionViewStore.class),
+                        mock(SessionBudgetService.class),
+                        mock(SessionUsageService.class),
+                        registry);
+
+        // A benign cursor race keeps serving committed events but is counted as a conflict.
+        doThrow(new SessionLogCursorConflictException("Export cursor conflict"))
+                .when(nativeLogs)
+                .refresh("s");
+        assertThat(api.list("s", null, 100, auth).block(Duration.ofSeconds(5))).isNotNull();
+        assertThat(registry.counter("agentscope.session.poll_refresh_conflict_degraded").count())
+                .isEqualTo(1.0);
+        assertThat(registry.counter("agentscope.session.poll_refresh_failure_degraded").count())
+                .isEqualTo(0.0);
+
+        // A real storage failure is still degraded for freshness, but counted and logged as error.
+        doThrow(new SessionLogException("storage down")).when(nativeLogs).refresh("s");
+        assertThat(api.list("s", null, 100, auth).block(Duration.ofSeconds(5))).isNotNull();
+        assertThat(registry.counter("agentscope.session.poll_refresh_conflict_degraded").count())
+                .isEqualTo(1.0);
+        assertThat(registry.counter("agentscope.session.poll_refresh_failure_degraded").count())
+                .isEqualTo(1.0);
+
+        // Repository lookups inside refresh() throw DataAccessException unwrapped; they must take
+        // the same failure path instead of escaping as a bare 500.
+        doThrow(new DataRetrievalFailureException("repository down")).when(nativeLogs).refresh("s");
+        assertThat(api.list("s", null, 100, auth).block(Duration.ofSeconds(5))).isNotNull();
+        assertThat(registry.counter("agentscope.session.poll_refresh_conflict_degraded").count())
+                .isEqualTo(1.0);
+        assertThat(registry.counter("agentscope.session.poll_refresh_failure_degraded").count())
+                .isEqualTo(2.0);
     }
 
     private SessionEventDto event(long seq, String type, Map<String, Object> data) {

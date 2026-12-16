@@ -319,7 +319,9 @@ cursor < runEndSeq  → 严格补导出后才允许写 outcome
 
 ```bash
 cd /Users/yanghui/IdeaProjects/agent-platform/agentscope-java
-mvn -T1 -pl agentscope-core -am -Dtest=FinalFactsBeforeStreamCompleteTest -Dsurefire.failIfNoSpecifiedTests=false test
+mvn -T1 -pl agentscope-core -am -Dtest=FinalFactsBeforeStreamCompleteTest,SessionRecorderFlushCancellationTest -Dsurefire.failIfNoSpecifiedTests=false test
+# SessionRecorderFlushCancellationTest 随 backport resilience 批次提交（Reactor 取消不中断
+# journal 写入），不属于本 plan 的 final-export 范围，但改动 core session 行为，一并验证。
 mvn -T1 -pl agentscope-service/service-dataplane -am -Dtest=SessionExportFlightTest,SessionTurnFinishExportFailureTest,SessionTurnRunnerStrictExportTest,SessionTurnInboxResumeTest,SessionTurnInboxRecoveryTest -Dsurefire.failIfNoSpecifiedTests=false test
 mvn -T1 -pl agentscope-service/service-dataplane -am spotless:check
 mvn -B -T1 clean verify -DexcludedGroups=e2e
@@ -430,22 +432,26 @@ P0 应作为一个原子变更，避免“已删除 Recorder 导出、却没有�
   - `SessionTurnInbox`：`RecoveredOutcome(outcome, runEndSeq)` 纯读取；native 扫描/flush 全部移出事务；`finish()` 严格收尾；dispatch 按成功 run/end + PUBLIC cursor 分流；`finalExportAttemptAt` 本地公平 map 按实际尝试时间轮转，五分钟失败以前提“本进程至少实际 flush 过一次”；单次 flush 1 秒；deleted→cancelled/缺失→failed 立即短路；`resume()` 对 `final_export_failed` 返回 409；`cancel()` 只延后 pending 计时一次。
   - `CommittedSessionEventProjector`：HEAD 即对非法 `turn/output` 返回 `Optional.empty()`；本次仅补充设计意图注释。正常正文仍投影为 `item.completed`；ERROR + 计数防护在 `SessionNativeLogService.sink()`。
 - P1（独立改动，工作区未提交）：
-  - `AgentSessionEventsController`：`/{id}/events` 轮询 refresh 捕获 `SessionLogException`，降级返回已提交事件，不向控制面传播 409。
+  - `AgentSessionEventsController`：`/{id}/events` 轮询 refresh 捕获 `SessionLogException` 与 `DataAccessException`（后者由 `refresh()` 内未包装的 repository 查询抛出），降级返回已提交事件，不向控制面传播 409；真实存储故障统一计 failure counter + error 日志。
   - Go `service_session_projector.go`：`session_history_conflict` 分类，退避封顶 1 秒；真实故障保留 30 秒上限。
 
 ### 最终验证记录（2026-12-16）
 
 ```bash
-mvn -T1 -pl agentscope-core -am -Dtest=FinalFactsBeforeStreamCompleteTest -Dsurefire.failIfNoSpecifiedTests=false test
-# Tests run: 40, Failures: 0, Errors: 0（completed/suspended 各 20）
+mvn -T1 -pl agentscope-core -am -Dtest=FinalFactsBeforeStreamCompleteTest,SessionRecorderFlushCancellationTest -Dsurefire.failIfNoSpecifiedTests=false test
+# Tests run: 41, Failures: 0, Errors: 0
+#  FinalFactsBeforeStreamCompleteTest 40（completed/suspended 各 20）/ SessionRecorderFlushCancellationTest 1
 
 mvn -T1 -pl agentscope-service/service-dataplane -am \
-  -Dtest=SessionExportFlightTest,SessionTurnFinishExportFailureTest,SessionTurnRunnerStrictExportTest,SessionTurnInboxResumeTest,SessionTurnInboxRecoveryTest \
+  -Dtest=AgentSessionEventsControllerTest,CommittedSessionEventProjectorTest,SessionTurnInboxRecoveryTest,SessionExportFlightTest,SessionTurnFinishExportFailureTest,SessionTurnRunnerStrictExportTest,SessionTurnInboxResumeTest \
   -Dsurefire.failIfNoSpecifiedTests=false test
-# Tests run: 28, Failures: 0, Errors: 0
-#  SessionExportFlightTest 8 / SessionTurnFinishExportFailureTest 6 /
-#  SessionTurnRunnerStrictExportTest 4 / SessionTurnInboxResumeTest 3 /
-#  SessionTurnInboxRecoveryTest 7
+# Tests run: 42, Failures: 0, Errors: 0
+#  SessionExportFlightTest 9 / SessionTurnFinishExportFailureTest 6 /
+#  SessionTurnRunnerStrictExportTest 6 / SessionTurnInboxResumeTest 3 /
+#  SessionTurnInboxRecoveryTest 9 / CommittedSessionEventProjectorTest 7 /
+#  AgentSessionEventsControllerTest 2
+mvn -T1 -pl agentscope-service/service-dataplane -DexcludedGroups=e2e test
+# 整个 dataplane 模块：Tests run: 80, Failures: 0, Errors: 0, Skipped: 2
 
 mvn -T1 -pl agentscope-service/service-dataplane -am spotless:check
 # BUILD SUCCESS
@@ -458,6 +464,17 @@ go build -buildvcs=false -o bin/service-controlplane ./cmd/service-controlplane
 
 §8 二十项测试已覆盖：正文/终态/run-end 顺序与 Recorder 可公开 assistant 契约；非法正文不毒化游标（ERROR/counter）；去重正文仍推进游标；超 200 条、source 缺失、事务内、stall、flight 等待超时与 1 秒上界；冲突后成功与持续失败 IDLE+`final_export_failed`；总 deadline、visible 后不重复 flush、多 run 取最新 run/end；公平轮转、未尝试不得失败、pending 不续 60 秒租约、保留首次计时；resume 409；deleted/source 立即终态；cancel 只延后一次；晚到正文不翻成功。Runner 严格屏障与 `failTurn` 映射通过反射在私有辅助方法上测试；公开事件先后由代码结构保证（严格 flush 在 `updateStatus` 之前、`session.error` 在 `turn.failed` 之前），未做全链路集成测试。
 
+### 补充审查修复（最终验证之后）
+
+- **高：公开正文后仍写 failed 的竞争窗口**。原恢复路径只在事务外读一次游标，flush 抛异常后 repair 可能补出正文，但事务仍按旧 `visible=false` 在五分钟超时时写 `turn.failed(final_export_failed)`，形成"正文先公开、随后失败"。修复：`SessionTurnInbox` 的成功恢复分支在 terminal 写入前、于共享 export flight 内重读游标（`SessionNativeLogService.underExportFlight`，有界等待）；flight 忙到超时则本 tick 顺延，绝不在未决快照上写失败。回归测试 `SessionTurnInboxRecoveryTest.bodyPublishedAfterSnapshotNeverWritesFailed`。
+- **中：非法正文防御不完整**。projector 原仅拒绝非 Map 与 system 角色。现对 `turn/output` 额外要求 `role=assistant` 且至少一个可公开内容块，否则返回 `Optional.empty`，交由 sink 记 ERROR/counter。回归测试 `CommittedSessionEventProjectorTest.turnOutputNeedsAssistantRoleAndPublicContent`、`validTurnOutputProjectsToFinalItemCompleted`。
+- **中（Standards）：五参构造器可见性回退**。保留 HEAD 的 `public SessionNativeLogService(...)` 五参构造器（委托六参构造器），避免破坏外部调用方兼容性；无指标的测试便捷构造器与公开六参构造器并存。
+- **中：`underExportFlight` 注释过度承诺**。其 timeout 只约束 flight 获取，不约束 `work.run()` 内的行锁/DB 事务，Java 无法中断阻塞中的 JDBC。注释已改为明确该边界（与 §7 "不能假装中断已阻塞 JDBC" 一致）；线性化语义不变，DB 慢仍占用共享调度线程是已知取舍。
+- **中：P1 轮询降级过宽**。新增 core `SessionLogCursorConflictException`（`JournalSessionLog` 的 cursor conflict/contention 改抛该子类），`AgentSessionEventsController` 分别捕获：良性游标冲突 → `agentscope.session.poll_refresh_conflict_degraded` + warn；真实存储故障 → `agentscope.session.poll_refresh_failure_degraded` + error。两个 counter 固定在 dataplane 已有的 MeterRegistry（无 tag、无高基数标签），七参构造器保留并委托新增的八参构造器（`@Autowired`），不破坏既有调用方。回归测试 `AgentSessionEventsControllerTest.pollingRefreshCountsBenignConflictSeparatelyFromStorageFailure` 覆盖三路：良性冲突计 conflict counter；`SessionLogException` 与 repository 抛出的 `DataAccessException` 均计 failure counter + error 日志、且仍返回已提交事件（后者原样冒泡成 500，属既有缺口，本轮一并补齐）。
+- **已核实不成立**：恢复扫描范围扩大——`dispatch()` 开头已有独立 active 续租循环，每 tick 先把 active 行 `leaseUntil` 刷到 `now+60s`，候选查询用同一 `now`，active 行不会进入全量扫描；事务内续租分支对候选基本不可达。Go `isHistoryConflict` 已由第三轮改为类型化判断（`errors.As` + 409 + body code），不再是字符串包含，无需再改。
+
+- **测试质量**：core 测试现断言完整 `turn/output < turn/completed < run/end` 链；`SessionTurnInboxResumeTest` 补"409 后新 Turn 仍可提交"。1 秒真实耗时上界由 `SessionExportFlightTest.flushThroughFlightWaitIsBoundedToAboutOneSecond` 以墙钟断言覆盖（不是只检查传入的 Duration）。未改的 review 建议：`SessionTurnRunnerStrictExportTest` 仍以反射辅助方法测试（见上，公开事件顺序由代码结构保证）；`failedTurnWithLateBodyStaysFailed` 验证 dispatch 不再重访 failed 行的不变量，正文公开与保留另由 `SessionExportFlightTest` + projector 测试覆盖。（`JournalSessionLog.java` 的 cursor conflict/contention 已改抛 `SessionLogCursorConflictException`，见上文 P1 修复条目。）
+
 ### 已知非本次改动的完整构建阻断
 
 - `mvn -B -T1 clean verify` 在 `agentscope-extensions-model-openai` 的 `OpenAIOfficialAPIE2ETest`（`@Tag("e2e")`，需 `OPENAI_API_KEY`，本地为无效值）失败，`RetryExhaustedException`；须 `-DexcludedGroups=e2e` 排除。CI 依赖该环境变量。
@@ -466,6 +483,8 @@ go build -buildvcs=false -o bin/service-controlplane ./cmd/service-controlplane
 ### 剩余工作与发布边界
 
 - 单副本是本次交付前提；多副本 repair 治理不做，未来按 §11 的 Turn 行租约设计纳入 HA 资格验证。
+- `agentscope.session.final_output_projection_dropped`、`agentscope.session.poll_refresh_conflict_degraded`、`agentscope.session.poll_refresh_failure_degraded` 已注册为 Micrometer counter（均无 tag），仓库内无告警规则；上线时需确认监控已抓取并配置告警阈值（尤其 failure counter 应触发告警，避免存储故障被降级掩盖）。
+- dispatch 每 tick 对最多 100 行重扫 native facts + 游标；单副本下已知取舍，先观测（尤其长会话 stuck Turn 的扫描耗时）再决定是否缓存 `runEndSeq`；@Scheduled 单线程约束不变。
 - 未提交、未推送任何代码；未部署 240。需明确授权后方可进行端到端验收（§10）。目前不能宣称问题已在线上修复。
 
 ---
@@ -475,3 +494,4 @@ Revision (2026-12-16): 根据审查补全 failTurn/turn.failed 错误语义、di
 Revision (2026-12-16): 第二轮审查返修——非法正文改为 Recorder 契约 + ERROR/指标，禁止 final-export 原 Turn resume，pending 公平轮转且实际尝试后才能失败，单次等待降为 1 秒，补充 deleted 短路、晚到正文产品语义及可执行测试命令。
 Revision (2026-12-16): 明确单副本/Recreate 是 single-exporter 前提，本次不实现跨节点 repair 跳过；未来 HA 使用 Turn 行 running/workerId/leaseUntil 覆盖整个收尾窗口。
 Revision (2026-12-16): 记录六个 @Scheduled 任务共享默认单线程的机制，明确慢存储/flight 等待才是真阻塞源；单次恢复降为 1 秒，以单次耗时余量测试替代脆弱墙钟断言，不引入 executor 或全局调度池变更。
+Revision (2026-12-16): 第三轮审查返修——Runner 显式捕获 deleted/source-missing 并与 Inbox 共用 `exportTerminalCode()` 单一映射（不再出现 session.error=turn_failed 与 turn.* 双码）；`finish()` 的真实 flush 经公共 `attemptFinalExport()` 登记 attemptAt；Go `isHistoryConflict` 改按 `*product.ManagedServiceError` + HTTP 409 + body code 判定；补 Runner/Inbox 映射与公平性回归测试，并锁定 register 的 agentId 断言。

@@ -261,6 +261,13 @@ public final class SessionRecorder {
      * outcome unknown, and retrying a partially applied commit is not safe. The work is therefore
      * submitted in a way that only the signal can be cancelled: the write always runs to
      * completion.
+     *
+     * <p>The {@link reactor.core.Disposable} returned by {@code schedule()} is deliberately not
+     * retained or disposed on cancellation — disposing it would interrupt the very write this
+     * method exists to protect. A cancelled sink simply ignores the eventual {@code success}/
+     * {@code error}, so the task finishes without leaving a waiter. The only uncovered edge is an
+     * explicit global {@code Schedulers.shutdownNow()} while a consumer is still subscribed: an
+     * application-shutdown scenario, not a runtime one.
      */
     private static Mono<Void> uninterruptible(Runnable work) {
         return Mono.<Void>create(

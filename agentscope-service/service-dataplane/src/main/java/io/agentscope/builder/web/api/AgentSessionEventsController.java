@@ -25,14 +25,20 @@ import io.agentscope.builder.web.managed.SessionEventPreviewBus;
 import io.agentscope.builder.web.managed.SessionNativeLogService;
 import io.agentscope.builder.web.managed.SessionUsageService;
 import io.agentscope.builder.web.managed.service.SessionEventLog;
+import io.agentscope.core.session.SessionLogCursorConflictException;
 import io.agentscope.core.session.SessionLogException;
 import io.agentscope.core.util.JsonUtils;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
@@ -53,6 +59,10 @@ import reactor.core.scheduler.Schedulers;
 @RequestMapping("/api/v1/agent-sessions")
 public final class AgentSessionEventsController {
     private static final Logger log = LoggerFactory.getLogger(AgentSessionEventsController.class);
+    private static final String REFRESH_CONFLICT_METRIC =
+            "agentscope.session.poll_refresh_conflict_degraded";
+    private static final String REFRESH_FAILURE_METRIC =
+            "agentscope.session.poll_refresh_failure_degraded";
 
     private final DataSessionService sessions;
     private final SessionEventLog events;
@@ -61,7 +71,14 @@ public final class AgentSessionEventsController {
     private final AgentSessionViewStore views;
     private final SessionBudgetService budgets;
     private final SessionUsageService usage;
+    private final Counter refreshConflictDegraded;
+    private final Counter refreshFailureDegraded;
 
+    /**
+     * Test / back-compatibility constructor only: counters are backed by a throwaway {@link
+     * SimpleMeterRegistry} and are never exported. Production uses the {@link Autowired}
+     * constructor below so the real registry is injected.
+     */
     public AgentSessionEventsController(
             DataSessionService sessions,
             SessionEventLog events,
@@ -70,6 +87,27 @@ public final class AgentSessionEventsController {
             AgentSessionViewStore views,
             SessionBudgetService budgets,
             SessionUsageService usage) {
+        this(
+                sessions,
+                events,
+                previews,
+                nativeLogs,
+                views,
+                budgets,
+                usage,
+                new SimpleMeterRegistry());
+    }
+
+    @Autowired
+    public AgentSessionEventsController(
+            DataSessionService sessions,
+            SessionEventLog events,
+            SessionEventPreviewBus previews,
+            SessionNativeLogService nativeLogs,
+            AgentSessionViewStore views,
+            SessionBudgetService budgets,
+            SessionUsageService usage,
+            MeterRegistry meterRegistry) {
         this.sessions = sessions;
         this.events = events;
         this.previews = previews;
@@ -77,6 +115,10 @@ public final class AgentSessionEventsController {
         this.views = views;
         this.budgets = budgets;
         this.usage = usage;
+        // Fixed names, no tags: a storage failure must be countable, not hidden in warn logs, and
+        // a session id must not become a high-cardinality tag.
+        this.refreshConflictDegraded = meterRegistry.counter(REFRESH_CONFLICT_METRIC);
+        this.refreshFailureDegraded = meterRegistry.counter(REFRESH_FAILURE_METRIC);
     }
 
     private static boolean publicEvent(SessionEventDto event) {
@@ -130,11 +172,24 @@ public final class AgentSessionEventsController {
                             // 只影响本次读取的新鲜度，不削弱成功终态前的严格导出保证。
                             try {
                                 nativeLogs.refresh(id);
-                            } catch (SessionLogException conflict) {
+                            } catch (SessionLogCursorConflictException conflict) {
+                                // A benign cursor race only costs freshness; keep it a warn and a
+                                // dedicated counter so it cannot mask a real storage failure.
+                                refreshConflictDegraded.increment();
                                 log.warn(
-                                        "Polling refresh conflict for session {}: {}",
+                                        "Polling refresh cursor conflict for session {}: {}",
                                         id,
                                         conflict.toString());
+                            } catch (SessionLogException | DataAccessException failure) {
+                                // Real persistence failures must stay visible, not be silently
+                                // downgraded as another benign conflict. Repository lookups inside
+                                // refresh() throw DataAccessException directly (unwrapped), so it
+                                // belongs on this path too rather than escaping as a bare 500.
+                                refreshFailureDegraded.increment();
+                                log.error(
+                                        "Polling refresh storage failure for session {}: {}",
+                                        id,
+                                        failure.toString());
                             }
                             long refreshMs = (System.nanoTime() - refreshStart) / 1_000_000;
                             if (seq > events.highWatermark(id))

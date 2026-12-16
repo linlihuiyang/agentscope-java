@@ -625,12 +625,14 @@ public class SessionNativeLogService {
         }
     }
 
-    /** Acquire the per-session export flight, waiting within the shared deadline when busy. */
     /**
      * Run {@code work} while holding the per-session export flight. Repair skips a busy session, so
      * it cannot publish the final body between the caller's visibility re-check and its terminal
-     * write; this linearizes "still pending → failed" against "repair published the body". Bounded
-     * by {@code timeout} so a stalled flight cannot pin the shared scheduler thread.
+     * write; this linearizes "still pending → failed" against "repair published the body".
+     *
+     * <p>{@code timeout} bounds only flight acquisition; it cannot interrupt {@code work.run()} once
+     * started. A row-lock wait or slow DB transaction inside the decision still occupies the shared
+     * scheduler thread — the same accepted tradeoff as the bounded flush (no fake JDBC deadline).
      */
     void underExportFlight(String sessionId, Duration timeout, Runnable work) {
         long deadline = System.nanoTime() + timeout.toNanos();
@@ -643,6 +645,7 @@ public class SessionNativeLogService {
         }
     }
 
+    /** Acquire the per-session export flight, waiting within the shared deadline when busy. */
     private CompletableFuture<Void> acquireFlight(String session, long deadline) {
         while (true) {
             CompletableFuture<Void> fresh = new CompletableFuture<>();

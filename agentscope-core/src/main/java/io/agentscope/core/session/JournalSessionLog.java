@@ -436,12 +436,12 @@ public final class JournalSessionLog implements SessionLog {
                 // 重放（异常不能被吞掉）。
                 long latest = readExportCursor(key);
                 if (latest >= next) return;
-                throw new SessionLogException("Export cursor conflict");
+                throw new SessionLogCursorConflictException("Export cursor conflict");
             }
             if (storage.compareAndSet(key, value == null ? 0 : value.version(), bytes(next)))
                 return;
         }
-        throw new SessionLogException("Export cursor contention");
+        throw new SessionLogCursorConflictException("Export cursor contention");
     }
 
     private long readExportCursor(String key) {
