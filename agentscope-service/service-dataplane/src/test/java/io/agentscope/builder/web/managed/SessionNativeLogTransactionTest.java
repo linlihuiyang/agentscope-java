@@ -40,10 +40,15 @@ import io.agentscope.core.session.SessionEvent;
 import io.agentscope.core.session.SessionKey;
 import io.agentscope.core.session.SessionLog;
 import io.agentscope.core.session.SessionLogException;
+import io.agentscope.core.session.SessionLogStore;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
@@ -219,12 +224,16 @@ class SessionNativeLogTransactionTest {
                         new DeletedSessionRegistry(),
                         mock(ManagedEventOutbox.class));
 
-        // repair() must drain pending events itself in batches (200 + 50 => 2 ACKs).
+        // repair() drains at most one bounded batch: 200 events => 1 ACK.
+        countingService.repair();
+        assertThat(advances).hasValue(1);
+        assertThat(log.exportCursor(sink)).isEqualTo(200L);
+        // The next repair picks up the remaining 50 events => 1 more ACK.
         countingService.repair();
         assertThat(advances).hasValue(2);
         assertThat(log.exportCursor(sink)).isEqualTo(250L);
 
-        // refresh() must also batch: another 250 pending events => 2 more ACKs.
+        // refresh() is bounded too: another 250 pending events need two calls.
         var moreWriter = log.acquire("more-bulk-writer", Duration.ofMinutes(1));
         var more = new ArrayList<SessionEvent>();
         for (long seq = 251; seq <= 500; seq++) {
@@ -234,6 +243,9 @@ class SessionNativeLogTransactionTest {
         }
         log.commit(moreWriter, "more-bulk", 250, more);
         log.release(moreWriter);
+        countingService.refresh("session");
+        assertThat(advances).hasValue(3);
+        assertThat(log.exportCursor(sink)).isEqualTo(450L);
         countingService.refresh("session");
         assertThat(advances).hasValue(4);
         assertThat(log.exportCursor(sink)).isEqualTo(500L);
@@ -354,6 +366,121 @@ class SessionNativeLogTransactionTest {
             }
         } finally {
             database.shutdown();
+        }
+    }
+
+    @Test
+    void refreshSharesOneBudgetAcrossInboxAndMainLog() {
+        var mainWriter = log.acquire("bulk-main", Duration.ofMinutes(1));
+        var main = new ArrayList<SessionEvent>();
+        for (long seq = 2; seq <= 101; seq++) {
+            main.add(
+                    new SessionEvent(
+                            1, "main-" + seq, seq, seq, "run/start", null, "turn", true, "{}"));
+        }
+        log.commit(mainWriter, "bulk-main", 1, main);
+        log.release(mainWriter);
+        var inbox = log.inbox();
+        var inboxWriter = inbox.acquire("bulk-inbox", Duration.ofMinutes(1));
+        var inboxEvents = new ArrayList<SessionEvent>();
+        for (long seq = 1; seq <= 150; seq++) {
+            inboxEvents.add(
+                    new SessionEvent(
+                            1, "inbox-" + seq, seq, seq, "run/start", null, "turn", true, "{}"));
+        }
+        inbox.commit(inboxWriter, "bulk-inbox", 0, inboxEvents);
+        inbox.release(inboxWriter);
+
+        service.refresh("session");
+        assertThat(inbox.exportCursor(sink)).isEqualTo(150L);
+        assertThat(log.exportCursor(sink)).isEqualTo(50L);
+        service.refresh("session");
+        assertThat(log.exportCursor(sink)).isEqualTo(101L);
+    }
+
+    private SessionNativeLogService blockingService(
+            SessionLogStore blockingStore,
+            AtomicInteger opens,
+            CountDownLatch entered,
+            CountDownLatch proceed) {
+        when(blockingStore.open(any(), any()))
+                .thenAnswer(
+                        call -> {
+                            if (opens.incrementAndGet() == 1) {
+                                entered.countDown();
+                                proceed.await();
+                            }
+                            return log;
+                        });
+        return new SessionNativeLogService(
+                blockingStore,
+                events,
+                sources,
+                new DeletedSessionRegistry(),
+                mock(ManagedEventOutbox.class));
+    }
+
+    @Test
+    void concurrentRefreshesOfOneSessionShareOneFlight() throws Exception {
+        var entered = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        var opens = new AtomicInteger();
+        var blocking = blockingService(mock(SessionLogStore.class), opens, entered, proceed);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            var leader =
+                    pool.submit(
+                            () -> {
+                                blocking.refresh("session");
+                                return null;
+                            });
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            var follower =
+                    pool.submit(
+                            () -> {
+                                blocking.refresh("session");
+                                return null;
+                            });
+            Thread.sleep(150);
+            assertThat(follower.isDone()).isFalse();
+            proceed.countDown();
+            leader.get(5, TimeUnit.SECONDS);
+            follower.get(5, TimeUnit.SECONDS);
+            assertThat(opens).hasValue(1);
+        } finally {
+            proceed.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void repairSkipsASessionAlreadyRefreshing() throws Exception {
+        var entered = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        var opens = new AtomicInteger();
+        var blocking = blockingService(mock(SessionLogStore.class), opens, entered, proceed);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            var leader =
+                    pool.submit(
+                            () -> {
+                                blocking.refresh("session");
+                                return null;
+                            });
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            var repair =
+                    pool.submit(
+                            () -> {
+                                blocking.repair();
+                                return null;
+                            });
+            repair.get(5, TimeUnit.SECONDS);
+            assertThat(opens).hasValue(1);
+            proceed.countDown();
+            leader.get(5, TimeUnit.SECONDS);
+        } finally {
+            proceed.countDown();
+            pool.shutdownNow();
         }
     }
 }

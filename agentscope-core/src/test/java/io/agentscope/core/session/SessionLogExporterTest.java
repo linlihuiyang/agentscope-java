@@ -278,4 +278,39 @@ class SessionLogExporterTest {
         acknowledgements.get(0).run();
         assertEquals(3, fresh.exportCursor(sink.name()));
     }
+
+    @Test
+    void boundedDrainStopsAtTheBudgetAndResumesFromTheCursor() {
+        var writer = log.acquire("budget-writer", Duration.ofMinutes(1));
+        var more = new ArrayList<SessionEvent>();
+        for (long seq = 3; seq <= 250; seq++) {
+            more.add(
+                    new SessionEvent(
+                            1, "e" + seq, seq, seq, "run/start", null, "turn", true, "{}"));
+        }
+        log.commit(writer, "more", 2, more);
+        log.release(writer);
+        var first = new ArrayList<Runnable>();
+        assertEquals(200, new SessionLogExporter(log, sink).drainBatch(first::add, 200));
+        assertEquals(200, received.size());
+        assertEquals(1, first.size());
+        first.get(0).run();
+        assertEquals(200, log.exportCursor(sink.name()));
+        var second = new ArrayList<Runnable>();
+        assertEquals(50, new SessionLogExporter(log, sink).drainBatch(second::add, 200));
+        assertEquals(250, received.size());
+        assertEquals(1, second.size());
+        second.get(0).run();
+        assertEquals(250, log.exportCursor(sink.name()));
+    }
+
+    @Test
+    void boundedDrainAcknowledgesTheShortTailWhenBudgetCutsIn() {
+        var acknowledgements = new ArrayList<Runnable>();
+        assertEquals(1, new SessionLogExporter(log, sink).drainBatch(acknowledgements::add, 1));
+        assertEquals(List.of(1L), received);
+        assertEquals(1, acknowledgements.size());
+        acknowledgements.get(0).run();
+        assertEquals(1, log.exportCursor(sink.name()));
+    }
 }

@@ -59,14 +59,27 @@ public final class SessionLogExporter {
      * rollback.
      */
     public synchronized void drainBatch(Consumer<Runnable> acknowledge) {
+        drainBatch(acknowledge, Integer.MAX_VALUE);
+    }
+
+    /**
+     * Bounded variant: accepts at most {@code maxEvents} native events and returns how many were
+     * accepted. Calling again resumes from the last acknowledged cursor. The budget applies to one
+     * log; callers that export several logs must divide it among them.
+     */
+    public synchronized int drainBatch(Consumer<Runnable> acknowledge, int maxEvents) {
+        if (maxEvents <= 0) return 0;
         long cursor = log.exportCursor(sink.name());
         long through = log.head().seq();
         long batchStart = cursor;
         long lastSeq = cursor;
         int inBatch = 0;
+        int accepted = 0;
         for (var event : log.scan(cursor, through)) {
+            if (accepted == maxEvents) break;
             sink.accept(event);
             lastSeq = event.seq();
+            accepted++;
             if (++inBatch == BATCH_SIZE) {
                 acknowledgeBatch(acknowledge, batchStart, lastSeq);
                 batchStart = lastSeq;
@@ -77,6 +90,7 @@ public final class SessionLogExporter {
         if (inBatch > 0) {
             acknowledgeBatch(acknowledge, batchStart, lastSeq);
         }
+        return accepted;
     }
 
     private void acknowledgeBatch(Consumer<Runnable> acknowledge, long expected, long next) {

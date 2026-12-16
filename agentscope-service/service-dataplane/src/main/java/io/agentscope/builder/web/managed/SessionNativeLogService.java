@@ -39,6 +39,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.PageRequest;
@@ -60,6 +64,13 @@ public class SessionNativeLogService {
     private final DeletedSessionRegistry deleted;
     private int page;
     private static final Logger LOG = LoggerFactory.getLogger(SessionNativeLogService.class);
+
+    /** Native events a single bounded refresh may export, shared by inbox and main log. */
+    private static final int REFRESH_EVENT_BUDGET = 200;
+
+    /** At most one bounded refresh per session; readers join, repair skips a busy session. */
+    private final ConcurrentMap<String, CompletableFuture<Void>> inFlight =
+            new ConcurrentHashMap<>();
 
     /** Public assistant item facts used to detect a duplicate final revision before append. */
     private record FinalAssistantSnapshot(Object content, Object status) {}
@@ -415,8 +426,39 @@ public class SessionNativeLogService {
                     HttpStatus.NOT_FOUND, "Child session is not linked to this parent");
     }
 
+    /**
+     * One flight per session: the first caller does the bounded work and later readers of the same
+     * session wait for that result instead of starting another drain. The flight is removed on
+     * completion so a later poll can refresh again. Different sessions never block each other.
+     */
+    private void runFlight(String session, boolean waitForExisting, Runnable work) {
+        CompletableFuture<Void> fresh = new CompletableFuture<>();
+        CompletableFuture<Void> existing = inFlight.putIfAbsent(session, fresh);
+        if (existing != null) {
+            if (!waitForExisting) return;
+            try {
+                existing.join();
+            } catch (CompletionException error) {
+                Throwable cause = error.getCause();
+                if (cause instanceof RuntimeException runtime) throw runtime;
+                if (cause instanceof Error failure) throw failure;
+                throw error;
+            }
+            return;
+        }
+        try {
+            work.run();
+            fresh.complete(null);
+        } catch (RuntimeException | Error error) {
+            fresh.completeExceptionally(error);
+            throw error;
+        } finally {
+            inFlight.remove(session, fresh);
+        }
+    }
+
     public void refresh(String session) {
-        sources.findById(session).ifPresent(this::drain);
+        runFlight(session, true, () -> sources.findById(session).ifPresent(this::drain));
     }
 
     private void drain(SessionExportSourceEntity source) {
@@ -426,17 +468,22 @@ public class SessionNativeLogService {
         var log =
                 store.open(
                         new SessionKey(source.userId, source.agentId, source.sessionId), context);
-        export(source.sessionId, log.inbox(), sink(source.sessionId));
-        export(source.sessionId, log, sink(source.sessionId));
+        // One shared budget: a slow inbox must neither starve the main log nor double the latency.
+        int remaining = REFRESH_EVENT_BUDGET;
+        remaining -= export(source.sessionId, log.inbox(), sink(source.sessionId), remaining);
+        if (remaining > 0) {
+            export(source.sessionId, log, sink(source.sessionId), remaining);
+        }
     }
 
-    private void export(String session, SessionLog log, SessionExportSink sink) {
+    private int export(String session, SessionLog log, SessionExportSink sink, int budget) {
         // backfill / refresh() / repair() all go through here: acknowledge once per bounded
         // batch instead of once per native event, cutting cursor-row writes by the batch factor.
-        new SessionLogExporter(log, sink)
+        return new SessionLogExporter(log, sink)
                 .drainBatch(
                         acknowledgement ->
-                                acknowledgeAfterCommit(session, sink.name(), acknowledgement));
+                                acknowledgeAfterCommit(session, sink.name(), acknowledgement),
+                        budget);
     }
 
     private void acknowledgeAfterCommit(String session, String sink, Runnable acknowledgement) {
@@ -470,7 +517,7 @@ public class SessionNativeLogService {
         var batch = sources.findAll(PageRequest.of(page, 100, Sort.by("sessionId")));
         for (var source : batch) {
             try {
-                drain(source);
+                runFlight(source.sessionId, false, () -> drain(source));
             } catch (RuntimeException error) {
                 LOG.warn("Session {} export pending retry: {}", source.sessionId, error.toString());
             }
