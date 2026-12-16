@@ -117,11 +117,13 @@ public final class SessionTurnInbox {
                 SessionTurnCommandEntity row,
                 RecoveredOutcome outcome,
                 boolean success,
-                boolean bodyVisible) {
+                boolean bodyVisible,
+                RuntimeException terminalError) {
             this.row = row;
             this.outcome = outcome;
             this.success = success;
             this.bodyVisible = bodyVisible;
+            this.terminalError = terminalError;
         }
     }
 
@@ -509,9 +511,7 @@ public final class SessionTurnInbox {
                     | SessionNativeLogService.ExportSourceMissingException error) {
                 terminalError = error;
             }
-            Recovery recovery = new Recovery(candidate, recovered, success, bodyVisible);
-            recovery.terminalError = terminalError;
-            recoveries.add(recovery);
+            recoveries.add(new Recovery(candidate, recovered, success, bodyVisible, terminalError));
         }
 
         // At most one potentially-blocking final-export flush per tick, but never the fixed
@@ -603,13 +603,8 @@ public final class SessionTurnInbox {
                                         if (successRun && visible) {
                                             // Body is public: complete with the recorded outcome.
                                             // Never flip a visible body to a later failure.
-                                            clearFinalExportAttempt(row.id);
-                                            row.status = outcome.outcome();
-                                            row.errorCode = null;
-                                            row.workerId = null;
-                                            row.leaseUntil = 0;
-                                            row.updatedAt = tick;
-                                            repository.save(row);
+                                            writeTurnTerminalLocked(
+                                                    row, outcome.outcome(), null, tick);
                                             events.appendCommand(
                                                     row.sessionId,
                                                     "turn." + row.status,
@@ -632,13 +627,8 @@ public final class SessionTurnInbox {
                                                 // this process actually flushed at least once:
                                                 // explicit failure. A row that never got a flush
                                                 // must first receive one, even past five minutes.
-                                                clearFinalExportAttempt(row.id);
-                                                row.status = "failed";
-                                                row.errorCode = FINAL_EXPORT_FAILED;
-                                                row.workerId = null;
-                                                row.leaseUntil = 0;
-                                                row.updatedAt = tick;
-                                                repository.save(row);
+                                                writeTurnTerminalLocked(
+                                                        row, "failed", FINAL_EXPORT_FAILED, tick);
                                                 events.appendCommand(
                                                         row.sessionId,
                                                         "turn.failed",
@@ -659,15 +649,13 @@ public final class SessionTurnInbox {
                                             return;
                                         }
                                         // No recoverable successful run/end: original crash path.
-                                        clearFinalExportAttempt(row.id);
                                         String recorded =
                                                 outcome == null ? null : outcome.outcome();
-                                        row.status = recorded == null ? "interrupted" : recorded;
-                                        row.errorCode = recorded == null ? "worker_lost" : null;
-                                        row.workerId = null;
-                                        row.leaseUntil = 0;
-                                        row.updatedAt = tick;
-                                        repository.save(row);
+                                        writeTurnTerminalLocked(
+                                                row,
+                                                recorded == null ? "interrupted" : recorded,
+                                                recorded == null ? "worker_lost" : null,
+                                                tick);
                                         events.appendCommand(
                                                 row.sessionId,
                                                 "turn." + row.status,
@@ -880,6 +868,18 @@ public final class SessionTurnInbox {
         finalExportAttemptAt.remove(id);
     }
 
+    /** Shared terminal row write under the row lock; callers publish their own terminal event. */
+    private void writeTurnTerminalLocked(
+            SessionTurnCommandEntity row, String status, String code, long tick) {
+        clearFinalExportAttempt(row.id);
+        row.status = status;
+        row.errorCode = code;
+        row.workerId = null;
+        row.leaseUntil = 0;
+        row.updatedAt = tick;
+        repository.save(row);
+    }
+
     /** The single flush entry point: every real attempt is registered for fair rotation. */
     private void attemptFinalExport(String turnId, String sessionId, long targetSeq) {
         finalExportAttemptAt.put(turnId, System.currentTimeMillis());
@@ -925,14 +925,8 @@ public final class SessionTurnInbox {
                 deleted
                         ? SessionNativeLogService.SESSION_DELETED
                         : SessionNativeLogService.EXPORT_SOURCE_MISSING;
-        clearFinalExportAttempt(row.id);
         active.remove(row.id);
-        row.status = status;
-        row.errorCode = code;
-        row.workerId = null;
-        row.leaseUntil = 0;
-        row.updatedAt = tick;
-        repository.save(row);
+        writeTurnTerminalLocked(row, status, code, tick);
         events.appendCommand(
                 row.sessionId, "turn." + status, failurePayload(row.id, code, status), null);
     }
@@ -1036,14 +1030,17 @@ public final class SessionTurnInbox {
                 }
             }
 
-            final String effective =
-                    error instanceof SessionNativeLogService.SessionDeletedException
-                            ? "cancelled"
-                            : closeoutInvariantFailure
-                                    ? "failed"
-                                    : (cancelled || successRequested
-                                            ? recovered.outcome()
-                                            : outcome);
+            String resolved;
+            if (error instanceof SessionNativeLogService.SessionDeletedException) {
+                resolved = "cancelled";
+            } else if (closeoutInvariantFailure) {
+                resolved = "failed";
+            } else if (cancelled || successRequested) {
+                resolved = recovered.outcome();
+            } else {
+                resolved = outcome;
+            }
+            final String effective = resolved;
             final Throwable finalError = error;
             tx.executeWithoutResult(
                     status -> {
@@ -1051,13 +1048,8 @@ public final class SessionTurnInbox {
                         if (!worker.equals(row.workerId)
                                 || (!row.status.equals("running")
                                         && !row.status.equals("cancel_requested"))) return;
-                        clearFinalExportAttempt(row.id);
                         String code = finalExportErrorCode(finalError);
-                        row.status = effective;
-                        row.updatedAt = System.currentTimeMillis();
-                        row.leaseUntil = 0;
-                        row.errorCode = code;
-                        repository.save(row);
+                        writeTurnTerminalLocked(row, effective, code, System.currentTimeMillis());
                         events.appendCommand(
                                 row.sessionId,
                                 "turn." + row.status,
