@@ -26,6 +26,7 @@ import io.agentscope.core.session.SessionInteractions;
 import io.agentscope.core.session.SessionRecovery;
 import io.agentscope.core.util.JsonUtils;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -58,6 +59,26 @@ public final class SessionTurnInbox {
     private final Set<String> active = ConcurrentHashMap.newKeySet();
     private static final Logger LOG = LoggerFactory.getLogger(SessionTurnInbox.class);
 
+    /**
+     * How long a turn may stay pending with a successfully recorded run/end but a final body that
+     * is still not public before it is explicitly failed. Independent of the 5s repair/export poll.
+     */
+    static final long FINAL_EXPORT_PENDING_TIMEOUT_MS = Duration.ofMinutes(5).toMillis();
+
+    /** Bounded single recovery flush so one pending turn cannot stall the shared scheduler. */
+    private static final Duration FINAL_EXPORT_ATTEMPT_TIMEOUT = Duration.ofSeconds(1);
+
+    /** Single shared error code for an explicit final-export failure, in DB and public events. */
+    static final String FINAL_EXPORT_FAILED = SessionNativeLogService.FINAL_EXPORT_FAILED;
+
+    /**
+     * When this process last actually called flush for a turn, used only for local fairness: the
+     * oldest actual attempt goes first and a five-minute failure requires at least one attempt.
+     * Intentionally not persisted — after a restart the row must be flushed once before it can
+     * fail, and that first flush re-seeds the map.
+     */
+    private final ConcurrentHashMap<String, Long> finalExportAttemptAt = new ConcurrentHashMap<>();
+
     public SessionTurnInbox(
             SessionTurnCommandRepository repository,
             TransactionTemplate tx,
@@ -82,6 +103,26 @@ public final class SessionTurnInbox {
 
     private static Turn view(SessionTurnCommandEntity row) {
         return new Turn(row.id, row.sessionId, row.status, row.createdAt, row.errorCode);
+    }
+
+    /** Durable recovery facts for one expired row, read outside the database transaction. */
+    private static final class Recovery {
+        final SessionTurnCommandEntity row;
+        final RecoveredOutcome outcome;
+        final boolean success;
+        boolean bodyVisible;
+        RuntimeException terminalError;
+
+        Recovery(
+                SessionTurnCommandEntity row,
+                RecoveredOutcome outcome,
+                boolean success,
+                boolean bodyVisible) {
+            this.row = row;
+            this.outcome = outcome;
+            this.success = success;
+            this.bodyVisible = bodyVisible;
+        }
     }
 
     public Turn accept(String user, String session, String key, String message) {
@@ -353,6 +394,13 @@ public final class SessionTurnInbox {
                                                             HttpStatus.NOT_FOUND));
                     if (!row.sessionId.equals(session) || !row.userId.equals(user))
                         throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+                    // final_export_failed means the native run already reached a terminal state;
+                    // resuming would replay the original model input and tool side effects. Retry
+                    // must be a brand-new turn, never this one.
+                    if (FINAL_EXPORT_FAILED.equals(row.errorCode))
+                        throw new ResponseStatusException(
+                                HttpStatus.CONFLICT,
+                                "final_export_failed turns cannot be resumed; submit a new turn");
                     if (eventId != null) {
                         var receipt = events.findByEventId(eventId);
                         if (receipt.isPresent()) {
@@ -410,6 +458,9 @@ public final class SessionTurnInbox {
                             .contains(row.status)) row.status = "cancelled";
                     else if (row.status.equals("running")) row.status = "cancel_requested";
                     else return view(row);
+                    // For a pending final-export turn this shifts the five-minute start once,
+                    // because later ticks read pendingSince from updatedAt when workerId is null.
+                    // It must not refresh on every recovery flush.
                     row.updatedAt = System.currentTimeMillis();
                     repository.save(row);
                     events.appendCommand(
@@ -438,39 +489,216 @@ public final class SessionTurnInbox {
                             repository.save(row);
                         }
                     });
+        // Read durable facts and the public cursor for every expired row outside any transaction.
+        // A deleted session or a missing export source is a terminal fact, not an invisible body.
+        var recoveries = new ArrayList<Recovery>();
         for (var candidate :
                 repository.findTop100ByStatusInAndLeaseUntilLessThanOrderByCreatedAtAsc(
                         List.of("running", "cancel_requested"), now)) {
-            tx.executeWithoutResult(
-                    status -> {
-                        var row = repository.lockById(candidate.id).orElseThrow();
-                        if (!row.status.equals("running") && !row.status.equals("cancel_requested"))
-                            return;
-                        if (worker.equals(row.workerId) && active.contains(row.id)) {
-                            if (row.status.equals("cancel_requested"))
-                                runner.cancelDurableTurn(row.sessionId, row.id);
-                            row.leaseUntil = now + 60000;
-                            repository.save(row);
-                        } else if (row.leaseUntil < now) {
-                            String completed = recoverOutcome(row);
-                            row.status = completed == null ? "interrupted" : completed;
-                            row.errorCode = completed == null ? "worker_lost" : null;
-                            repository.save(row);
-                            events.appendCommand(
-                                    row.sessionId,
-                                    "turn." + row.status,
-                                    Map.of(
-                                            "turn_id",
-                                            row.id,
-                                            "status",
-                                            row.status,
-                                            "reason",
-                                            "worker_lost",
-                                            "requires_explicit_resume",
-                                            completed == null),
-                                    null);
-                        }
-                    });
+            RecoveredOutcome recovered = null;
+            boolean success = false;
+            boolean bodyVisible = false;
+            RuntimeException terminalError = null;
+            try {
+                recovered = recoverOutcome(candidate);
+                success = recovered != null && isSuccessOutcome(recovered.outcome());
+                if (success)
+                    bodyVisible =
+                            nativeLogs.exportCursor(candidate.sessionId) >= recovered.runEndSeq();
+            } catch (SessionNativeLogService.SessionDeletedException
+                    | SessionNativeLogService.ExportSourceMissingException error) {
+                terminalError = error;
+            }
+            Recovery recovery = new Recovery(candidate, recovered, success, bodyVisible);
+            recovery.terminalError = terminalError;
+            recoveries.add(recovery);
+        }
+
+        // At most one potentially-blocking final-export flush per tick, but never the fixed
+        // createdAt first: the row with the oldest actual attempt goes first and a row that never
+        // got a flush (attemptAt 0) wins, so pending turns rotate fairly.
+        Recovery flushTarget = null;
+        for (var recovery : recoveries) {
+            if (recovery.terminalError != null || !recovery.success || recovery.bodyVisible)
+                continue;
+            if (flushTarget == null || attemptAt(recovery.row.id) < attemptAt(flushTarget.row.id))
+                flushTarget = recovery;
+        }
+        if (flushTarget != null) {
+            // Always give the selected row a real flush, even when its pending clock is already
+            // past five minutes: a row that never got a flush must not fail without one first.
+            // The timeout only gates the failure decision in the transaction below.
+            try {
+                attemptFinalExport(
+                        flushTarget.row.id,
+                        flushTarget.row.sessionId,
+                        flushTarget.outcome.runEndSeq());
+                flushTarget.bodyVisible =
+                        nativeLogs.exportCursor(flushTarget.row.sessionId)
+                                >= flushTarget.outcome.runEndSeq();
+            } catch (SessionNativeLogService.SessionDeletedException
+                    | SessionNativeLogService.ExportSourceMissingException error) {
+                flushTarget.terminalError = error;
+            } catch (RuntimeException error) {
+                LOG.warn(
+                        "Session {} final export recovery pending: {}",
+                        flushTarget.row.sessionId,
+                        error.toString());
+            }
+        }
+
+        final long tick = now;
+        for (var recovery : recoveries) {
+            var candidate = recovery.row;
+            final RecoveredOutcome outcome = recovery.outcome;
+            final boolean successRun = recovery.success;
+            final RuntimeException terminalError = recovery.terminalError;
+            Runnable decide =
+                    () ->
+                            tx.executeWithoutResult(
+                                    status -> {
+                                        var row = repository.lockById(candidate.id).orElseThrow();
+                                        if (!row.status.equals("running")
+                                                && !row.status.equals("cancel_requested")) return;
+                                        if (worker.equals(row.workerId)
+                                                && active.contains(row.id)) {
+                                            if (row.status.equals("cancel_requested"))
+                                                runner.cancelDurableTurn(row.sessionId, row.id);
+                                            row.leaseUntil = tick + 60000;
+                                            repository.save(row);
+                                            return;
+                                        }
+                                        // A concurrent claimant renewed the lease; never overwrite
+                                        // it with a stale snapshot read before the lock.
+                                        if (row.leaseUntil >= tick) return;
+
+                                        if (terminalError != null) {
+                                            writeExportSourceTerminalLocked(
+                                                    row, terminalError, tick);
+                                            return;
+                                        }
+                                        boolean visible = false;
+                                        RuntimeException lateTerminal = null;
+                                        if (successRun) {
+                                            // Re-read the watermark under the export flight held by
+                                            // the caller: repair cannot publish the body between
+                                            // the earlier snapshot and this terminal decision, so a
+                                            // visible body can never be followed by a failed write.
+                                            try {
+                                                visible =
+                                                        nativeLogs.exportCursor(candidate.sessionId)
+                                                                >= outcome.runEndSeq();
+                                            } catch (SessionNativeLogService.SessionDeletedException
+                                                    | SessionNativeLogService
+                                                                    .ExportSourceMissingException
+                                                            error) {
+                                                lateTerminal = error;
+                                            }
+                                        }
+                                        if (lateTerminal != null) {
+                                            writeExportSourceTerminalLocked(
+                                                    row, lateTerminal, tick);
+                                            return;
+                                        }
+                                        if (successRun && visible) {
+                                            // Body is public: complete with the recorded outcome.
+                                            // Never flip a visible body to a later failure.
+                                            clearFinalExportAttempt(row.id);
+                                            row.status = outcome.outcome();
+                                            row.errorCode = null;
+                                            row.workerId = null;
+                                            row.leaseUntil = 0;
+                                            row.updatedAt = tick;
+                                            repository.save(row);
+                                            events.appendCommand(
+                                                    row.sessionId,
+                                                    "turn." + row.status,
+                                                    Map.of("turn_id", row.id, "status", row.status),
+                                                    null);
+                                            return;
+                                        }
+                                        if (successRun) {
+                                            // pendingSince is the first pending tick: workerId is
+                                            // cleared then and updatedAt is preserved on later
+                                            // ticks. cancel() may shift it once.
+                                            long pendingSince =
+                                                    row.workerId != null ? tick : row.updatedAt;
+                                            boolean attempted =
+                                                    finalExportAttemptAt.containsKey(row.id);
+                                            if (attempted
+                                                    && tick - pendingSince
+                                                            >= FINAL_EXPORT_PENDING_TIMEOUT_MS) {
+                                                // Body never became visible within five minutes AND
+                                                // this process actually flushed at least once:
+                                                // explicit failure. A row that never got a flush
+                                                // must first receive one, even past five minutes.
+                                                clearFinalExportAttempt(row.id);
+                                                row.status = "failed";
+                                                row.errorCode = FINAL_EXPORT_FAILED;
+                                                row.workerId = null;
+                                                row.leaseUntil = 0;
+                                                row.updatedAt = tick;
+                                                repository.save(row);
+                                                events.appendCommand(
+                                                        row.sessionId,
+                                                        "turn.failed",
+                                                        failurePayload(
+                                                                row.id,
+                                                                FINAL_EXPORT_FAILED,
+                                                                "failed"),
+                                                        null);
+                                            } else {
+                                                // Keep running as pending. First entry stamps
+                                                // updatedAt, later ticks preserve the original
+                                                // time. Due again next tick.
+                                                if (row.workerId != null) row.updatedAt = tick;
+                                                row.workerId = null;
+                                                row.leaseUntil = tick;
+                                                repository.save(row);
+                                            }
+                                            return;
+                                        }
+                                        // No recoverable successful run/end: original crash path.
+                                        clearFinalExportAttempt(row.id);
+                                        String recorded =
+                                                outcome == null ? null : outcome.outcome();
+                                        row.status = recorded == null ? "interrupted" : recorded;
+                                        row.errorCode = recorded == null ? "worker_lost" : null;
+                                        row.workerId = null;
+                                        row.leaseUntil = 0;
+                                        row.updatedAt = tick;
+                                        repository.save(row);
+                                        events.appendCommand(
+                                                row.sessionId,
+                                                "turn." + row.status,
+                                                Map.of(
+                                                        "turn_id",
+                                                        row.id,
+                                                        "status",
+                                                        row.status,
+                                                        "reason",
+                                                        "worker_lost",
+                                                        "requires_explicit_resume",
+                                                        recorded == null),
+                                                null);
+                                    });
+            if (successRun) {
+                // Linearize the visibility re-check and terminal write against repair: repair
+                // skips a busy session, so it cannot publish the body while we decide failed vs
+                // completed. A flight still busy past the bound defers the row to the next tick;
+                // never write failed on an undecided visibility snapshot.
+                try {
+                    nativeLogs.underExportFlight(
+                            candidate.sessionId, FINAL_EXPORT_ATTEMPT_TIMEOUT, decide);
+                } catch (SessionNativeLogService.FinalExportFailedException error) {
+                    LOG.warn(
+                            "Session {} final export decision deferred: {}",
+                            candidate.sessionId,
+                            error.toString());
+                }
+            } else {
+                decide.run();
+            }
         }
         for (var candidate : repository.findDispatchable(PageRequest.of(0, 100))) {
             if (active.size() >= 32) return;
@@ -594,44 +822,119 @@ public final class SessionTurnInbox {
         }
     }
 
-    private String recoverOutcome(SessionTurnCommandEntity row) {
+    /** Pure read of the latest durable facts for a turn; no export side effect. */
+    private record RecoveredOutcome(String outcome, long runEndSeq) {}
+
+    /**
+     * Read the latest valid run/end for this turn from the main native log. {@code run/start}
+     * clears any prior result so multiple physical runs and continuations resolve to the newest
+     * run/end. No refresh/flush here: native log reads stay outside the database transaction.
+     */
+    private RecoveredOutcome recoverOutcome(SessionTurnCommandEntity row) {
         if (row.nativeStartSeq < 0) return null;
         var session = sessions.get(row.userId, row.sessionId);
         var log = nativeLogs.open(session);
         long cursor = row.nativeStartSeq, upper = log.head().seq();
         String outcome = null;
+        long runEndSeq = -1;
         while (cursor < upper) {
             var batch = log.readAfter(cursor, 256);
             if (batch.isEmpty()) break;
             for (var fact : batch) {
                 if (fact.seq() > upper) break;
                 if (row.id.equals(fact.turnId())) {
-                    if (fact.type().equals("run/start")) outcome = null;
-                    if (fact.type().equals("run/end"))
+                    if (fact.type().equals("run/start")) {
+                        outcome = null;
+                        runEndSeq = -1;
+                    }
+                    if (fact.type().equals("run/end")) {
                         outcome = String.valueOf(fact.data().get("status"));
+                        runEndSeq = fact.seq();
+                    }
                 }
                 cursor = fact.seq();
             }
         }
         if (outcome == null) return null;
-        refreshBestEffort(row.sessionId);
-        return outcome.equals("suspended") ? "requires_action" : outcome;
+        return new RecoveredOutcome(
+                outcome.equals("suspended") ? "requires_action" : outcome, runEndSeq);
     }
 
-    /**
-     * 导出原生事实到公开事件是 best-effort：导出失败（如 Export cursor conflict）不能回滚 Turn
-     * 终态或中断收尾。未确认的后缀交由 SessionNativeLogService.repair() 的周期任务从实际游标重放，
-     * 不复用 Turn 的 60s 工作租约。
-     */
-    private void refreshBestEffort(String sessionId) {
-        try {
-            nativeLogs.refresh(sessionId);
-        } catch (RuntimeException error) {
-            LOG.warn(
-                    "Session {} final export pending retry via repair: {}",
-                    sessionId,
-                    error.toString());
-        }
+    /** Only a successful run/end gets the final-body watermark barrier. */
+    private static boolean isSuccessOutcome(String outcome) {
+        return "completed".equals(outcome) || "requires_action".equals(outcome);
+    }
+
+    private static String finalExportErrorCode(Throwable error) {
+        if (error == null) return null;
+        String exportCode = SessionNativeLogService.exportTerminalCode(error);
+        return exportCode != null ? exportCode : error.getClass().getSimpleName();
+    }
+
+    /** The last actual flush attempt for local fairness; 0 means never flushed this process. */
+    private long attemptAt(String id) {
+        return finalExportAttemptAt.getOrDefault(id, 0L);
+    }
+
+    private void clearFinalExportAttempt(String id) {
+        finalExportAttemptAt.remove(id);
+    }
+
+    /** The single flush entry point: every real attempt is registered for fair rotation. */
+    private void attemptFinalExport(String turnId, String sessionId, long targetSeq) {
+        finalExportAttemptAt.put(turnId, System.currentTimeMillis());
+        nativeLogs.flushThrough(sessionId, targetSeq, FINAL_EXPORT_ATTEMPT_TIMEOUT);
+    }
+
+    /** One failure payload shape for final-export, deleted and missing-source terminals. */
+    private static Map<String, Object> failurePayload(String turnId, String code, String status) {
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("turn_id", turnId);
+        payload.put("status", status);
+        payload.put("reason", code);
+        payload.put("error_code", code);
+        return payload;
+    }
+
+    /** Only carry a machine code for the export terminals; ordinary failures keep the old shape. */
+    private static Map<String, Object> terminalPayload(String turnId, String status, String code) {
+        if (FINAL_EXPORT_FAILED.equals(code)
+                || SessionNativeLogService.EXPORT_SOURCE_MISSING.equals(code)
+                || SessionNativeLogService.SESSION_DELETED.equals(code))
+            return failurePayload(turnId, code, status);
+        return Map.of("turn_id", turnId, "status", status);
+    }
+
+    /** A Runner-side terminal export error goes through the same locked terminal write. */
+    private void writeTerminalFromRunner(String id, RuntimeException error) {
+        active.remove(id);
+        tx.executeWithoutResult(
+                status -> {
+                    var row = repository.lockById(id).orElse(null);
+                    if (row == null || !worker.equals(row.workerId)) return;
+                    writeExportSourceTerminalLocked(row, error, System.currentTimeMillis());
+                });
+    }
+
+    /** Called under the row lock from dispatch: deleted => cancelled, missing source => failed. */
+    private void writeExportSourceTerminalLocked(
+            SessionTurnCommandEntity row, RuntimeException error, long tick) {
+        boolean deleted = error instanceof SessionNativeLogService.SessionDeletedException;
+        String status = deleted ? "cancelled" : "failed";
+        String code =
+                deleted
+                        ? SessionNativeLogService.SESSION_DELETED
+                        : SessionNativeLogService.EXPORT_SOURCE_MISSING;
+        clearFinalExportAttempt(row.id);
+        active.remove(row.id);
+        row.status = status;
+        row.errorCode = code;
+        row.workerId = null;
+        row.leaseUntil = 0;
+        row.updatedAt = tick;
+        repository.save(row);
+        events.appendCommand(
+                row.sessionId, "turn." + status, failurePayload(row.id, code, status), null);
     }
 
     private void requeue(String id) {
@@ -661,42 +964,104 @@ public final class SessionTurnInbox {
     private void finish(String id, String outcome, Throwable error) {
         try {
             var completed = repository.findById(id).orElseThrow();
-            // 先在事务外 best-effort 导出：最终 assistant 事实（turn/output → item.completed →
-            // TEXT_MESSAGE_END）必须先投影，事务内的 turn.completed 才能映射成 RUN_FINISHED，
-            // 保证正文先于 RUN_FINISHED。导出失败（如 409）只记日志，不能跳过下面的 Turn 终态
-            // 写入，也不能让续租停止后落到 60s 租约超时被补写成 worker_lost；未确认后缀由
-            // repair() 周期从实际游标重放。
-            refreshBestEffort(completed.sessionId);
+
+            // Read durable facts outside the transaction. Cancelled and success outcomes both
+            // resolve from the latest run/end; failed/interrupted keep their existing error path.
+            RecoveredOutcome recovered = null;
+            boolean cancelled = outcome.equals("cancelled");
+            boolean successRequested = isSuccessOutcome(outcome);
+            boolean closeoutInvariantFailure = false;
+
+            if (cancelled || successRequested) {
+                recovered = recoverOutcome(completed);
+                if (recovered == null) {
+                    if (cancelled) {
+                        // No durable fact yet: defer to cancel_requested for the next dispatch
+                        // tick.
+                        tx.executeWithoutResult(
+                                status -> {
+                                    var row = repository.lockById(id).orElse(null);
+                                    if (row == null || !worker.equals(row.workerId)) return;
+                                    row.status = "cancel_requested";
+                                    row.workerId = null;
+                                    row.leaseUntil = System.currentTimeMillis() + 5000;
+                                    repository.save(row);
+                                });
+                        return;
+                    }
+                    // A success outcome with no run/end is a closeout invariant failure: never
+                    // publish success in that case.
+                    closeoutInvariantFailure = true;
+                    error = new IllegalStateException("Successful turn is missing a run/end fact");
+                } else if (successRequested) {
+                    try {
+                        if (nativeLogs.exportCursor(completed.sessionId) >= recovered.runEndSeq()) {
+                            // Body already public: no re-export and no later flip to failed.
+                        } else {
+                            // A is done but the body is not yet public: strict re-export before
+                            // writing the terminal state, all outside the transaction.
+                            try {
+                                attemptFinalExport(id, completed.sessionId, recovered.runEndSeq());
+                            } catch (SessionNativeLogService.SessionDeletedException
+                                    | SessionNativeLogService.ExportSourceMissingException
+                                            terminalError) {
+                                writeTerminalFromRunner(id, terminalError);
+                                return;
+                            } catch (RuntimeException exportError) {
+                                // Body still not visible: keep the turn running as pending and let
+                                // dispatch watermark recovery finish it, with no public terminal.
+                                active.remove(id);
+                                tx.executeWithoutResult(
+                                        status -> {
+                                            var row = repository.lockById(id).orElse(null);
+                                            if (row == null
+                                                    || !worker.equals(row.workerId)
+                                                    || (!row.status.equals("running")
+                                                            && !row.status.equals(
+                                                                    "cancel_requested"))) return;
+                                            if (row.workerId != null)
+                                                row.updatedAt = System.currentTimeMillis();
+                                            row.workerId = null;
+                                            row.leaseUntil = System.currentTimeMillis();
+                                            repository.save(row);
+                                        });
+                                return;
+                            }
+                        }
+                    } catch (SessionNativeLogService.SessionDeletedException
+                            | SessionNativeLogService.ExportSourceMissingException terminalError) {
+                        writeTerminalFromRunner(id, terminalError);
+                        return;
+                    }
+                }
+            }
+
+            final String effective =
+                    error instanceof SessionNativeLogService.SessionDeletedException
+                            ? "cancelled"
+                            : closeoutInvariantFailure
+                                    ? "failed"
+                                    : (cancelled || successRequested
+                                            ? recovered.outcome()
+                                            : outcome);
+            final Throwable finalError = error;
             tx.executeWithoutResult(
                     status -> {
                         var row = repository.lockById(id).orElseThrow();
                         if (!worker.equals(row.workerId)
                                 || (!row.status.equals("running")
                                         && !row.status.equals("cancel_requested"))) return;
-                        String effective = outcome;
-                        if (outcome.equals("completed")) {
-                            String recorded = recoverOutcome(row);
-                            if (recorded != null) effective = recorded;
-                        }
-                        if (outcome.equals("cancelled")) {
-                            effective = recoverOutcome(row);
-                            if (effective == null) {
-                                row.status = "cancel_requested";
-                                row.workerId = null;
-                                row.leaseUntil = System.currentTimeMillis() + 5000;
-                                repository.save(row);
-                                return;
-                            }
-                        }
+                        clearFinalExportAttempt(row.id);
+                        String code = finalExportErrorCode(finalError);
                         row.status = effective;
                         row.updatedAt = System.currentTimeMillis();
                         row.leaseUntil = 0;
-                        row.errorCode = error == null ? null : error.getClass().getSimpleName();
+                        row.errorCode = code;
                         repository.save(row);
                         events.appendCommand(
                                 row.sessionId,
                                 "turn." + row.status,
-                                Map.of("turn_id", id, "status", row.status),
+                                terminalPayload(row.id, row.status, code),
                                 null);
                     });
         } finally {

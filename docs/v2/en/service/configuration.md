@@ -57,6 +57,7 @@ These are **Dataplane Spring properties**. Supply them through a loaded applicat
 | `builder.agent-api.trace-enabled` | `false` | Administrator diagnostics; ownership and ROLE_ADMIN / ROLE_SESSION_TRACE are still required |
 | `builder.agent-api.inbox-poll-ms` | `1000` | Durable task dispatch polling interval in milliseconds |
 | `builder.agent-api.export-poll-ms` | `5000` | Native-to-public event catch-up interval in milliseconds, not a token refresh interval |
+| `builder.agent-api.final-export-timeout-ms` | `60000` | Total budget for the strict final-body export before a success terminal state; on timeout the Turn fails with `final_export_failed` |
 | `builder.session-event.mirror-item-delta-enabled` | `true` | Mirror `item.delta` public events into the control-plane outbox; `false` skips only `item.delta` for newly enqueued events |
 
 For example, in YAML actually loaded by Dataplane:

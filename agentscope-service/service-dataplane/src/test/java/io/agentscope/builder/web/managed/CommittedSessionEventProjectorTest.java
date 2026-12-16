@@ -220,4 +220,58 @@ class CommittedSessionEventProjectorTest {
                 projected.payload().get("content"));
         assertEquals("msg-1", projected.payload().get("message_id"));
     }
+
+    private static SessionEvent finalOutputEvent(String role, Object content) {
+        var message = new LinkedHashMap<String, Object>();
+        message.put("id", "m1");
+        message.put("role", role);
+        message.put("content", content);
+        var data = new LinkedHashMap<String, Object>();
+        data.put("status", "completed");
+        data.put("message", message);
+        return new SessionEvent(
+                1,
+                "final-1",
+                1,
+                1_000L,
+                "turn/output",
+                "run-1",
+                "turn-1",
+                true,
+                JsonUtils.getJsonCodec().toJson(data));
+    }
+
+    @Test
+    void turnOutputNeedsAssistantRoleAndPublicContent() {
+        // A non-assistant role or a body with no projectable block must be dropped so the sink can
+        // log/count the contract miss instead of publishing a hollow item.completed.
+        assertTrue(
+                CommittedSessionEventProjector.project(
+                                finalOutputEvent(
+                                        "user",
+                                        java.util.List.of(Map.of("type", "text", "text", "hi"))))
+                        .isEmpty());
+        assertTrue(
+                CommittedSessionEventProjector.project(
+                                finalOutputEvent(
+                                        "assistant",
+                                        java.util.List.of(Map.of("type", "private", "text", "hi"))))
+                        .isEmpty());
+        assertTrue(
+                CommittedSessionEventProjector.project(
+                                finalOutputEvent("assistant", java.util.List.of()))
+                        .isEmpty());
+    }
+
+    @Test
+    void validTurnOutputProjectsToFinalItemCompleted() {
+        var projected =
+                CommittedSessionEventProjector.project(
+                                finalOutputEvent(
+                                        "assistant",
+                                        java.util.List.of(Map.of("type", "text", "text", "hi"))))
+                        .orElseThrow();
+        assertEquals("item.completed", projected.type());
+        assertEquals(Boolean.TRUE, projected.payload().get("final_output"));
+    }
 }

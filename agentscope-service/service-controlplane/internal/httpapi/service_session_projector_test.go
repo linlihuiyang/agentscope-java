@@ -19,11 +19,14 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/product"
 	"github.com/google/uuid"
 )
 
@@ -101,6 +104,46 @@ func newProjHarness(t *testing.T, opts ...projHarnessOpt) *projHarness {
 		h.p.Wait()
 	})
 	return h
+}
+
+func TestHistoryConflictBackoffCappedAtOneSecond(t *testing.T) {
+	p := &sessionProjector{cfg: projectorConfig{
+		minInterval: 100 * time.Millisecond,
+		maxBackoff:  30 * time.Second,
+	}}
+	// Many consecutive failures: a real fault still backs off toward the 30s cap.
+	real := p.backoffForErrorLocked(12, errors.New("database unavailable"))
+	if real < 10*time.Second {
+		t.Fatalf("real fault backoff too small: %v", real)
+	}
+	// A data-plane session_history_conflict (export cursor catching up) must resolve quickly.
+	// Classification reads the 409 body code, so a reworded message still counts.
+	conflict := &product.ManagedServiceError{
+		StatusCode: http.StatusConflict,
+		Message:    `{"error":"session_history_conflict","message":"cursor catching up, new wording"}`,
+	}
+	if !isHistoryConflict(conflict) {
+		t.Fatal("history conflict not classified")
+	}
+	if !isHistoryConflict(fmt.Errorf("project failed: %w", conflict)) {
+		t.Fatal("wrapped history conflict not classified")
+	}
+	capped := p.backoffForErrorLocked(12, conflict)
+	if capped > historyConflictBackoffCap {
+		t.Fatalf("history conflict backoff %v exceeds cap %v", capped, historyConflictBackoffCap)
+	}
+	if isHistoryConflict(nil) ||
+		isHistoryConflict(errors.New("database unavailable")) ||
+		isHistoryConflict(&product.ManagedServiceError{
+			StatusCode: http.StatusInternalServerError,
+			Message:    `{"error":"session_history_conflict"}`,
+		}) ||
+		isHistoryConflict(&product.ManagedServiceError{
+			StatusCode: http.StatusConflict,
+			Message:    `{"error":"other_conflict"}`,
+		}) {
+		t.Fatal("non-history-conflict error classified as history conflict")
+	}
 }
 
 func (h *projHarness) callCount() int {

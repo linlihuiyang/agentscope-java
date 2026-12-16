@@ -59,6 +59,8 @@ curl --fail-with-body -sS -X POST "$SESSION_URL/turns/$TURN_ID/cancel" \
 
 当 `/turns/{turnId}/capabilities` 的 `available_commands` 包含 `resume` 时，可以向同一路径下的 `/resume` 提交恢复命令。恢复保留原 Turn ID，并从已保存的状态继续。若任务仍在等待用户答复，应先处理待办；若工具调用结果未知，应先核实结果。不要把恢复当成重新提交任务的通用替代品。
 
+公开 `error_code` 为 `final_export_failed` 的 Turn 已完成模型运行，但最终正文在截止时间内未能导出。对它调用恢复会返回 `409 Conflict`：重放原始输入会重复模型输出和工具副作用，因此应提交新的 Turn 来重试。其 Session 处于 `idle` 仅表示可以接收新的 Turn，并不代表该 Turn 成功。若后续修复补发了正文，该 Turn 仍保持 `failed`，已公开的正文会被保留，绝不翻转为成功。
+
 <span id="budgets"></span>
 <span id="选择限制层次"></span>
 <span id="原生会话与子-agent-用量"></span>

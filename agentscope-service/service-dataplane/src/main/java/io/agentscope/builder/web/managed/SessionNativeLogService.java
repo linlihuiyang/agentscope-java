@@ -29,8 +29,13 @@ import io.agentscope.core.session.SessionEvent;
 import io.agentscope.core.session.SessionExportSink;
 import io.agentscope.core.session.SessionKey;
 import io.agentscope.core.session.SessionLog;
+import io.agentscope.core.session.SessionLogException;
 import io.agentscope.core.session.SessionLogExporter;
 import io.agentscope.core.session.SessionLogStore;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -43,8 +48,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
@@ -62,8 +71,60 @@ public class SessionNativeLogService {
     private final SessionEventLog events;
     private final SessionExportSourceRepository sources;
     private final DeletedSessionRegistry deleted;
+    private final Counter finalOutputProjectionDropped;
     private int page;
     private static final Logger LOG = LoggerFactory.getLogger(SessionNativeLogService.class);
+
+    /** The single public sink name. Every export path must use this constant. */
+    static final String PUBLIC_SINK = "agentscope-service-public-v1";
+
+    /** Shared failure code for a final body that could not be exported, in DB and public events. */
+    static final String FINAL_EXPORT_FAILED = "final_export_failed";
+
+    /** Terminal codes shared by Runner and Inbox so one event chain carries a single code. */
+    static final String SESSION_DELETED = "session_deleted";
+
+    static final String EXPORT_SOURCE_MISSING = "export_source_missing";
+
+    /** Counter for defensive final-body projection misses (no high-cardinality tags). */
+    static final String FINAL_OUTPUT_DROPPED_METRIC =
+            "agentscope.session.final_output_projection_dropped";
+
+    /**
+     * Raised by the strict final-export barrier when the body cannot be confirmed public in time.
+     * Runner and Inbox share this type (by class, not by message) to drive the failure path.
+     */
+    static class FinalExportFailedException extends RuntimeException {
+        FinalExportFailedException(String message) {
+            super(message);
+        }
+
+        FinalExportFailedException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /** The export source row is gone; no retry can ever reveal the final body. */
+    static class ExportSourceMissingException extends RuntimeException {
+        ExportSourceMissingException(String message) {
+            super(message);
+        }
+    }
+
+    /** The session was deleted; export must stop immediately with a cancellation terminal. */
+    static class SessionDeletedException extends RuntimeException {
+        SessionDeletedException(String message) {
+            super(message);
+        }
+    }
+
+    /** Single mapping from an export terminal exception to its public code; null if not one. */
+    static String exportTerminalCode(Throwable error) {
+        if (error instanceof FinalExportFailedException) return FINAL_EXPORT_FAILED;
+        if (error instanceof ExportSourceMissingException) return EXPORT_SOURCE_MISSING;
+        if (error instanceof SessionDeletedException) return SESSION_DELETED;
+        return null;
+    }
 
     /** Native events a single bounded refresh may export, shared by inbox and main log. */
     private static final int REFRESH_EVENT_BUDGET = 200;
@@ -109,17 +170,30 @@ public class SessionNativeLogService {
         return null;
     }
 
+    @Autowired
+    public SessionNativeLogService(
+            SessionLogStore store,
+            SessionEventLog events,
+            SessionExportSourceRepository sources,
+            DeletedSessionRegistry deleted,
+            ManagedEventOutbox outbox,
+            MeterRegistry meterRegistry) {
+        this.store = store;
+        this.events = events;
+        this.sources = sources;
+        this.deleted = deleted;
+        this.outbox = outbox;
+        this.finalOutputProjectionDropped = meterRegistry.counter(FINAL_OUTPUT_DROPPED_METRIC);
+    }
+
+    /** Convenience constructor for callers that do not supply a metrics registry. */
     public SessionNativeLogService(
             SessionLogStore store,
             SessionEventLog events,
             SessionExportSourceRepository sources,
             DeletedSessionRegistry deleted,
             ManagedEventOutbox outbox) {
-        this.store = store;
-        this.events = events;
-        this.sources = sources;
-        this.deleted = deleted;
-        this.outbox = outbox;
+        this(store, events, sources, deleted, outbox, new SimpleMeterRegistry());
     }
 
     public void beginAdmission(
@@ -252,7 +326,7 @@ public class SessionNativeLogService {
         var committed = new HashMap<String, FinalAssistantSnapshot>();
         return new SessionExportSink() {
             public String name() {
-                return "agentscope-service-public-v1";
+                return PUBLIC_SINK;
             }
 
             public void accept(SessionEvent event) {
@@ -284,6 +358,17 @@ public class SessionNativeLogService {
                                                     status,
                                                     "source",
                                                     Map.of("native_event_id", event.eventId()))));
+                }
+                if (event.type().equals("turn/output") && projected.isEmpty()) {
+                    // A defensive projection miss on the final body is observable, but must not
+                    // ACK-block the shared cursor: skip the fact and let later turns export.
+                    LOG.error(
+                            "Dropped illegal final turn/output projection: session={} turn={}"
+                                    + " event={}",
+                            session,
+                            event.turnId(),
+                            event.eventId());
+                    finalOutputProjectionDropped.increment();
                 }
                 if (event.type().equals("turn/output")
                         && projected.isPresent()
@@ -477,6 +562,111 @@ public class SessionNativeLogService {
 
     public void refresh(String session) {
         runFlight(session, true, () -> sources.findById(session).ifPresent(this::drain));
+    }
+
+    /** Build the main native log for a source, independent of the durable inbox. */
+    private SessionLog mainLog(SessionExportSourceEntity source) {
+        var context =
+                RuntimeContext.builder().userId(source.userId).sessionId(source.sessionId).build();
+        return store.open(new SessionKey(source.userId, source.agentId, source.sessionId), context);
+    }
+
+    /**
+     * Public-sink cursor of the main native log, i.e. the final-body visibility watermark. A
+     * missing source or deleted session is a terminal condition, never a "body not yet visible"
+     * zero cursor: callers must short-circuit instead of waiting out the five-minute recovery.
+     */
+    long exportCursor(String sessionId) {
+        return mainLog(requireExportSource(sessionId)).exportCursor(PUBLIC_SINK);
+    }
+
+    /** Resolve the main export source or throw a distinguishable terminal exception. */
+    private SessionExportSourceEntity requireExportSource(String sessionId) {
+        var source = sources.findById(sessionId).orElse(null);
+        if (source == null)
+            throw new ExportSourceMissingException("No export source for session " + sessionId);
+        if (deleted.isDeleted(sessionId))
+            throw new SessionDeletedException("Session deleted: " + sessionId);
+        return source;
+    }
+
+    /**
+     * Strict final-export barrier. Exports the main native log in bounded batches until the public
+     * cursor reaches {@code targetSeq} or the deadline expires. Never runs inside a transaction:
+     * acknowledgements apply immediately so a later poll cannot replay an uncommitted cursor.
+     * Throws a retryable {@link SessionLogException} on a stalled cursor and a terminal
+     * {@link FinalExportFailedException} on timeout. A missing source or deleted session throws a
+     * {@link ExportSourceMissingException} / {@link SessionDeletedException} so recovery can go
+     * straight to the appropriate terminal state.
+     */
+    void flushThrough(String sessionId, long targetSeq, Duration timeout) {
+        if (TransactionSynchronizationManager.isActualTransactionActive())
+            throw new IllegalStateException("flushThrough must not run inside a transaction");
+        var source = requireExportSource(sessionId);
+        var log = mainLog(source);
+        var sink = sink(sessionId);
+        long deadline = System.nanoTime() + timeout.toNanos();
+        CompletableFuture<Void> owned = acquireFlight(sessionId, deadline);
+        try {
+            while (log.exportCursor(PUBLIC_SINK) < targetSeq) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0)
+                    throw new FinalExportFailedException(
+                            "Final export timed out for session " + sessionId);
+                long before = log.exportCursor(PUBLIC_SINK);
+                export(sessionId, log, sink, REFRESH_EVENT_BUDGET);
+                long after = log.exportCursor(PUBLIC_SINK);
+                if (after < targetSeq && after <= before)
+                    throw new SessionLogException("Final export stalled for session " + sessionId);
+            }
+        } finally {
+            owned.complete(null);
+            inFlight.remove(sessionId, owned);
+        }
+    }
+
+    /** Acquire the per-session export flight, waiting within the shared deadline when busy. */
+    /**
+     * Run {@code work} while holding the per-session export flight. Repair skips a busy session, so
+     * it cannot publish the final body between the caller's visibility re-check and its terminal
+     * write; this linearizes "still pending → failed" against "repair published the body". Bounded
+     * by {@code timeout} so a stalled flight cannot pin the shared scheduler thread.
+     */
+    void underExportFlight(String sessionId, Duration timeout, Runnable work) {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        CompletableFuture<Void> owned = acquireFlight(sessionId, deadline);
+        try {
+            work.run();
+        } finally {
+            owned.complete(null);
+            inFlight.remove(sessionId, owned);
+        }
+    }
+
+    private CompletableFuture<Void> acquireFlight(String session, long deadline) {
+        while (true) {
+            CompletableFuture<Void> fresh = new CompletableFuture<>();
+            CompletableFuture<Void> existing = inFlight.putIfAbsent(session, fresh);
+            if (existing == null) return fresh;
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0)
+                throw new FinalExportFailedException(
+                        "Final export timed out waiting for flight: " + session);
+            try {
+                existing.get(remaining, TimeUnit.NANOSECONDS);
+            } catch (TimeoutException e) {
+                throw new FinalExportFailedException(
+                        "Final export timed out waiting for flight: " + session, e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new FinalExportFailedException("Final export interrupted: " + session, e);
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof RuntimeException runtime) throw runtime;
+                if (cause instanceof Error error) throw error;
+                throw new FinalExportFailedException("In-flight export failed: " + session, cause);
+            }
+        }
     }
 
     private void drain(SessionExportSourceEntity source) {

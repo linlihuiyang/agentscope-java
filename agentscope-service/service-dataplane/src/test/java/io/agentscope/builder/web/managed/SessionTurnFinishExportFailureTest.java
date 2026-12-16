@@ -17,9 +17,12 @@ package io.agentscope.builder.web.managed;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -33,9 +36,12 @@ import io.agentscope.builder.web.persistence.jpa.SessionActionCommandRepository;
 import io.agentscope.builder.web.persistence.jpa.SessionTurnCommandEntity;
 import io.agentscope.builder.web.persistence.jpa.SessionTurnCommandRepository;
 import io.agentscope.builder.web.toolbus.ToolConfirmationCoordinator;
+import io.agentscope.core.session.SessionEvent;
+import io.agentscope.core.session.SessionLog;
 import io.agentscope.core.session.SessionLogException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
@@ -43,8 +49,9 @@ import org.junit.jupiter.api.Test;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * P0-2 回归：Turn 收尾的最终导出失败（如 Export cursor conflict）不能跳过 Turn 终态、不能让
- * 续租停止后落到 60s 租约超时被补写成 worker_lost。导出失败由 repair() 周期从实际游标重放。
+ * P0 strict-closeout regression: Inbox.finish() only publishes a success terminal state after the
+ * final body is public (PUBLIC cursor >= run/end seq). A failure stays pending without a public
+ * terminal, and {@code final_export_failed} is carried in both DB errorCode and the public event.
  */
 class SessionTurnFinishExportFailureTest {
     private SessionTurnCommandRepository repository;
@@ -52,6 +59,8 @@ class SessionTurnFinishExportFailureTest {
     private SessionEventLog events;
     private SessionTurnInbox inbox;
     private SessionTurnCommandEntity row;
+    private SessionLog log;
+    private DataSessionService sessions;
     private String worker;
 
     @BeforeEach
@@ -59,6 +68,8 @@ class SessionTurnFinishExportFailureTest {
         repository = mock(SessionTurnCommandRepository.class);
         events = mock(SessionEventLog.class);
         nativeLogs = mock(SessionNativeLogService.class);
+        sessions = mock(DataSessionService.class);
+        log = mock(SessionLog.class);
         var tx = mock(TransactionTemplate.class);
         doAnswer(
                         call -> {
@@ -72,18 +83,20 @@ class SessionTurnFinishExportFailureTest {
                 new SessionTurnInbox(
                         repository,
                         tx,
-                        mock(DataSessionService.class),
+                        sessions,
                         mock(SessionTurnRunner.class),
                         events,
                         nativeLogs,
                         mock(SessionActionCommandRepository.class),
                         mock(ToolConfirmationCoordinator.class));
 
-        // 反射注入本测试可控的 worker id，并认领一条 running 的 Turn
         Field workerField = SessionTurnInbox.class.getDeclaredField("worker");
         workerField.setAccessible(true);
         worker = UUID.randomUUID().toString();
         workerField.set(inbox, worker);
+
+        when(sessions.get("user", "session")).thenReturn(mock(ManagedSessionDto.class));
+        when(nativeLogs.open(any())).thenReturn(log);
 
         row = new SessionTurnCommandEntity();
         row.id = "turn";
@@ -91,37 +104,126 @@ class SessionTurnFinishExportFailureTest {
         row.userId = "user";
         row.status = "running";
         row.workerId = worker;
-        row.nativeStartSeq = -1; // recoverOutcome 跳过，直接采用传入 outcome
+        row.nativeStartSeq = 1;
         when(repository.findById("turn")).thenReturn(Optional.of(row));
         when(repository.lockById("turn")).thenReturn(Optional.of(row));
     }
 
+    private void facts(long headSeq, SessionEvent... facts) {
+        when(log.head()).thenReturn(new SessionLog.Head(headSeq, 0, "", 0, ""));
+        when(log.readAfter(anyLong(), anyInt())).thenReturn(List.of(facts));
+    }
+
+    private static SessionEvent fact(long seq, String type, String status) {
+        return new SessionEvent(
+                1,
+                "e-" + seq,
+                seq,
+                seq,
+                type,
+                "run",
+                "turn",
+                true,
+                "{\"status\":\"" + status + "\"}");
+    }
+
     @Test
-    void exportConflictDoesNotSkipTerminalStateOrWriteWorkerLost() throws Exception {
-        doThrow(new SessionLogException("Export cursor conflict"))
-                .when(nativeLogs)
-                .refresh("session");
+    void bodyAlreadyVisibleWritesCompletedWithoutReflush() throws Exception {
+        facts(5, fact(1, "run/start", "running"), fact(5, "run/end", "completed"));
+        when(nativeLogs.exportCursor("session")).thenReturn(5L);
 
         invokeFinish("completed", null);
 
-        // 终态必须已写入，且不是 worker_lost
         assertThat(row.status).isEqualTo("completed");
         assertThat(row.leaseUntil).isZero();
         assertThat(row.errorCode).isNull();
-        verify(repository).save(row);
-        verify(events)
-                .appendCommand(
-                        org.mockito.ArgumentMatchers.eq("session"),
-                        org.mockito.ArgumentMatchers.eq("turn.completed"),
-                        anyMap(),
-                        isNull());
-        // 不能出现 worker_lost 原因
+        verify(nativeLogs, never()).flushThrough(anyString(), anyLong(), any());
+        verify(events).appendCommand(eq("session"), eq("turn.completed"), anyMap(), isNull());
+    }
+
+    @Test
+    void conflictThenFlushSuccessWritesCompleted() throws Exception {
+        facts(5, fact(1, "run/start", "running"), fact(5, "run/end", "completed"));
+        when(nativeLogs.exportCursor("session")).thenReturn(3L, 5L);
+
+        invokeFinish("completed", null);
+
+        assertThat(row.status).isEqualTo("completed");
+        verify(nativeLogs).flushThrough(eq("session"), eq(5L), any());
+    }
+
+    @Test
+    void exportFailureKeepsTurnRunningAsPendingWithoutPublicTerminal() throws Exception {
+        facts(5, fact(1, "run/start", "running"), fact(5, "run/end", "completed"));
+        when(nativeLogs.exportCursor("session")).thenReturn(3L);
+        doThrow(new SessionLogException("Export cursor conflict"))
+                .when(nativeLogs)
+                .flushThrough(eq("session"), eq(5L), any());
+
+        invokeFinish("completed", null);
+
+        // No public success and no worker_lost; the turn stays running as pending and is due again.
+        assertThat(row.status).isEqualTo("running");
+        assertThat(row.workerId).isNull();
+        assertThat(row.leaseUntil).isGreaterThan(0);
+        verify(events, never()).appendCommand(eq("session"), eq("turn.completed"), anyMap(), any());
         verify(events, never())
                 .appendCommand(
                         anyString(),
                         anyString(),
                         argThat(m -> "worker_lost".equals(m.get("reason"))),
                         any());
+    }
+
+    @Test
+    void finalExportFailureWritesUnifiedErrorCodeAndPublicPayload() throws Exception {
+        facts(5, fact(1, "run/start", "running"), fact(5, "run/end", "failed"));
+        when(nativeLogs.exportCursor("session")).thenReturn(5L);
+
+        invokeFinish(
+                "failed",
+                new SessionNativeLogService.FinalExportFailedException("export timed out"));
+
+        assertThat(row.status).isEqualTo("failed");
+        assertThat(row.errorCode).isEqualTo("final_export_failed");
+        verify(events)
+                .appendCommand(
+                        eq("session"),
+                        eq("turn.failed"),
+                        argThat(
+                                m ->
+                                        "final_export_failed".equals(m.get("error_code"))
+                                                && "final_export_failed".equals(m.get("reason"))),
+                        isNull());
+    }
+
+    @Test
+    void latestRunEndWinsAcrossMultiplePhysicalRuns() throws Exception {
+        // A second physical run (continuation) supersedes the first: recoverOutcome must use the
+        // newest run/end.seq=7, not the stale completed run/end.seq=3.
+        facts(
+                7,
+                fact(1, "run/start", "running"),
+                fact(3, "run/end", "completed"),
+                fact(4, "run/start", "running"),
+                fact(7, "run/end", "completed"));
+        when(nativeLogs.exportCursor("session")).thenReturn(5L);
+
+        invokeFinish("completed", null);
+
+        verify(nativeLogs).flushThrough(eq("session"), eq(7L), any());
+        assertThat(row.status).isEqualTo("completed");
+    }
+
+    @Test
+    void successWithoutRunEndFailsInsteadOfPublishingSuccess() throws Exception {
+        facts(2, fact(1, "run/start", "running"), fact(2, "turn/output", "completed"));
+        when(nativeLogs.exportCursor("session")).thenReturn(2L);
+
+        invokeFinish("completed", null);
+
+        assertThat(row.status).isEqualTo("failed");
+        verify(events, never()).appendCommand(eq("session"), eq("turn.completed"), anyMap(), any());
     }
 
     private void invokeFinish(String outcome, Throwable error) throws Exception {

@@ -57,6 +57,7 @@ Application 的并发和 token 预算通过 Application API 管理；Session 的
 | `builder.agent-api.trace-enabled` | `false` | 管理员诊断；启用后仍检查 session 所有者及 ROLE_ADMIN / ROLE_SESSION_TRACE |
 | `builder.agent-api.inbox-poll-ms` | `1000` | 持久任务队列的派发轮询间隔（毫秒） |
 | `builder.agent-api.export-poll-ms` | `5000` | 原生日志公共事件补导出轮询间隔（毫秒），不是 SSE token 刷新周期 |
+| `builder.agent-api.final-export-timeout-ms` | `60000` | 成功终态前严格导出最终正文的总预算；超时后 Turn 以 `final_export_failed` 失败 |
 | `builder.session-event.mirror-item-delta-enabled` | `true` | 是否把 `item.delta` 公共事件镜像到控制面 outbox；设为 `false` 时仅跳过新入队的 `item.delta` |
 
 在 Dataplane 实际加载的 YAML 中，例如：

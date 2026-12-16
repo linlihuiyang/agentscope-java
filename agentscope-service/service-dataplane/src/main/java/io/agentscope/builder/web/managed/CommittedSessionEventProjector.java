@@ -108,9 +108,21 @@ public final class CommittedSessionEventProjector {
         if (event.executionRunId() != null) source.put("execution_run_id", event.executionRunId());
         payload.put("source", source);
         if (type.equals("item.completed")) {
+            // A defensive projection miss must not poison the shared export cursor: return empty
+            // so the fact is skipped and later turns keep exporting. The Recorder contract that a
+            // successful turn always carries a public assistant message is pinned by the core test;
+            // SessionNativeLogService logs + counts the rare miss for observability.
             if (!(data.get("message") instanceof Map<?, ?> message)) return Optional.empty();
             if ("system".equalsIgnoreCase(String.valueOf(message.get("role"))))
                 return Optional.empty();
+            // For the final-body fact, require a public assistant message with at least one
+            // projectable content block. Anything else must be dropped so SessionNativeLogService
+            // logs + counts the contract miss instead of publishing a hollow item.completed.
+            boolean finalOutput = event.type().equals("turn/output");
+            if (finalOutput && !"assistant".equalsIgnoreCase(String.valueOf(message.get("role"))))
+                return Optional.empty();
+            var content = publicContent(message.get("content"));
+            if (finalOutput && content.isEmpty()) return Optional.empty();
             String itemId =
                     data.get("modelCallId") == null
                             ? "item_" + message.get("id")
@@ -120,13 +132,13 @@ public final class CommittedSessionEventProjector {
             item.put("message_id", message.get("id"));
             item.put("type", event.type().equals("tool/result") ? "tool_result" : "message");
             item.put("role", message.get("role"));
-            item.put("content", publicContent(message.get("content")));
+            item.put("content", content);
             item.put("status", data.getOrDefault("status", "completed"));
             payload.put("item_id", itemId);
             payload.put("item", item);
             if (data.get("modelCallId") != null)
                 payload.put("model_call_id", data.get("modelCallId"));
-            if (event.type().equals("turn/output")) payload.put("final_output", true);
+            if (finalOutput) payload.put("final_output", true);
         } else if (type.equals("item.started") || type.equals("item.delta")) {
             String itemId = "item_model_" + data.get("modelCallId");
             payload.put("item_id", itemId);

@@ -41,9 +41,9 @@ import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.session.SessionExecution;
-import io.agentscope.core.session.SessionExportSink;
 import io.agentscope.core.session.SessionInbox;
 import io.agentscope.core.session.SessionInteractions;
+import io.agentscope.core.session.SessionLogException;
 import io.agentscope.core.session.SessionModelPolicy;
 import io.agentscope.core.session.SessionRecorder;
 import io.agentscope.core.session.SessionTurns;
@@ -57,6 +57,7 @@ import io.agentscope.harness.agent.tools.McpConnectionException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -75,6 +76,7 @@ import org.reactivestreams.Subscription;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.stereotype.Service;
@@ -174,6 +176,10 @@ public class SessionTurnRunner {
     private SessionNativeLogService nativeLogs;
 
     @Autowired private SessionBudgetService budgets;
+
+    /** Total budget for the strict final-export barrier, shared by all retries and sleeps. */
+    @Value("${builder.agent-api.final-export-timeout-ms:60000}")
+    private long finalExportTimeoutMs = 60000;
 
     @Autowired
     public void setNativeLogs(SessionNativeLogService nativeLogs) {
@@ -425,6 +431,35 @@ public class SessionTurnRunner {
                                             session,
                                             ex,
                                             "core_permission_confirmation_unavailable",
+                                            admittedScope,
+                                            lease.coordinationId());
+                                } catch (SessionNativeLogService.SessionDeletedException
+                                        | SessionNativeLogService.ExportSourceMissingException ex) {
+                                    commandFailure = ex;
+                                    String code = SessionNativeLogService.exportTerminalCode(ex);
+                                    log.warn(
+                                            "Managed session export terminal: sessionId={},"
+                                                    + " code={}, error={}",
+                                            session.id(),
+                                            code,
+                                            ex.getMessage());
+                                    failTurn(
+                                            session,
+                                            ex,
+                                            code,
+                                            admittedScope,
+                                            lease.coordinationId());
+                                } catch (SessionNativeLogService.FinalExportFailedException ex) {
+                                    commandFailure = ex;
+                                    log.warn(
+                                            "Managed session final export failed: sessionId={},"
+                                                    + " error={}",
+                                            session.id(),
+                                            ex.getMessage());
+                                    failTurn(
+                                            session,
+                                            ex,
+                                            SessionNativeLogService.FINAL_EXPORT_FAILED,
                                             admittedScope,
                                             lease.coordinationId());
                                 } catch (Exception ex) {
@@ -755,7 +790,6 @@ public class SessionTurnRunner {
                         }));
         if (nativeLogs != null) {
             nativeLogs.register(session);
-            rcBuilder.put(SessionExportSink.CONTEXT_KEY, nativeLogs.sink(session.id()));
             if (command != null) {
                 var log = nativeLogs.open(session);
                 var latest = SessionTurns.read(log).latest();
@@ -871,9 +905,6 @@ public class SessionTurnRunner {
                 }
                 throw new RuntimeException(error);
             }
-            // Native export is asynchronous during generation. Flush committed output before
-            // status_idle so the control-plane Endpoint collector sees the final answer first.
-            if (nativeLogs != null) nativeLogs.refresh(session.id());
             String outcome = SessionRecorder.outcome(resultReason.get());
             if (command != null) command.outcome().set(outcome);
             if ("failed".equals(outcome))
@@ -884,6 +915,17 @@ public class SessionTurnRunner {
                         "Core PermissionEngine returned PERMISSION_ASKING without a durable service"
                             + " HITL ticket; configure the tool with permissionPolicy=always_ask to"
                             + " use resumable AgentScope Service approval");
+            }
+            // Native export is asynchronous during generation. [strict-final-export] Confirm the
+            // final body is public before publishing any success terminal state, so the collector
+            // never sees status_idle / turn.completed ahead of the answer. Failure outcomes skip
+            // the barrier and keep their existing error handling.
+            if (nativeLogs != null
+                    && !"failed".equals(outcome)
+                    && !"cancelled".equals(outcome)
+                    && !"interrupted".equals(outcome)) {
+                long target = nativeLogs.open(session).head().seq();
+                strictFinalExport(session, target);
             }
             if (suspended.get() || corePermissionAsking.get()) {
                 if (command != null) command.outcome().set("requires_action");
@@ -943,6 +985,41 @@ public class SessionTurnRunner {
         return data;
     }
 
+    /**
+     * Strict final-export barrier with a single total deadline. The deadline covers every flush,
+     * flight wait and backoff sleep; a retryable conflict/stall backs off 200ms → 2s and reuses
+     * only the remaining time. A terminal {@link SessionNativeLogService.FinalExportFailedException}
+     * is raised when the budget is exhausted, before any success status is published.
+     */
+    private void strictFinalExport(ManagedSessionDto session, long target) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(finalExportTimeoutMs);
+        long backoffMs = 200;
+        while (true) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0)
+                throw new SessionNativeLogService.FinalExportFailedException(
+                        "Final export timed out for session " + session.id());
+            try {
+                nativeLogs.flushThrough(session.id(), target, Duration.ofNanos(remaining));
+                return;
+            } catch (SessionNativeLogService.FinalExportFailedException terminal) {
+                throw terminal;
+            } catch (SessionLogException retryable) {
+                long sleepMs = Math.min(backoffMs, TimeUnit.NANOSECONDS.toMillis(remaining));
+                if (sleepMs > 0) {
+                    try {
+                        Thread.sleep(sleepMs);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new SessionNativeLogService.FinalExportFailedException(
+                                "Final export interrupted for session " + session.id(), ie);
+                    }
+                }
+                backoffMs = Math.min(backoffMs * 2, 2000);
+            }
+        }
+    }
+
     private void failTurn(
             ManagedSessionDto session,
             Throwable error,
@@ -951,14 +1028,21 @@ public class SessionTurnRunner {
             String handsOwnerId) {
         var mcpFailure =
                 error instanceof McpConnectionException ? (McpConnectionException) error : null;
+        String exportCode = SessionNativeLogService.exportTerminalCode(error);
         if (mcpFailure != null) code = "mcp_connection_failed_error";
+        // Export terminals always win over a caller-supplied generic code, including the
+        // "turn_failed" used by the outer catch: one event chain carries one machine code.
+        if (exportCode != null) code = exportCode;
+        boolean retryable =
+                mcpFailure != null
+                        || SessionNativeLogService.FINAL_EXPORT_FAILED.equals(exportCode);
         ApiErrorDetail detail =
                 ApiErrorDetail.of(
                                 ApiErrorType.API,
                                 code,
                                 error.getMessage() != null ? error.getMessage() : code)
                         .withSessionId(session.id())
-                        .withRetryStatus(mcpFailure == null ? "not_retrying" : "next_turn");
+                        .withRetryStatus(retryable ? "next_turn" : "not_retrying");
         Map<String, Object> payload = new LinkedHashMap<>();
         Map<String, Object> errorDetails = detail.toMap();
         if (mcpFailure != null) errorDetails.put("mcp_server_name", mcpFailure.getServerName());
@@ -970,9 +1054,7 @@ public class SessionTurnRunner {
         sessionService.updateStatus(
                 session.ownerId(),
                 session.id(),
-                mcpFailure == null
-                        ? DataSessionService.STATUS_TERMINATED
-                        : DataSessionService.STATUS_IDLE,
+                retryable ? DataSessionService.STATUS_IDLE : DataSessionService.STATUS_TERMINATED,
                 stopReason,
                 executionScope);
         handsLeaseService.release(session.id(), handsOwnerId);

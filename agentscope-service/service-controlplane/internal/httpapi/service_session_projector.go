@@ -18,13 +18,16 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/product"
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/sessionapi"
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/store"
 	"github.com/google/uuid"
@@ -339,6 +342,37 @@ func (p *sessionProjector) backoffLocked(failures int) time.Duration {
 	return time.Duration(float64(d) * jitter)
 }
 
+// historyConflictBackoffCap bounds the retry delay for a benign data-plane
+// session_history_conflict (export cursor catching up). Such a conflict resolves
+// on the next pass and must not pay the real-fault exponential backoff that
+// previously delayed body delivery by tens of seconds.
+const historyConflictBackoffCap = time.Second
+
+func isHistoryConflict(err error) bool {
+	var apiErr *product.ManagedServiceError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+		return false
+	}
+	// The data plane puts its machine code in the 409 body, not in the status text.
+	var body struct {
+		Code string `json:"error"`
+	}
+	if json.Unmarshal([]byte(apiErr.Message), &body) != nil {
+		return false
+	}
+	return body.Code == "session_history_conflict"
+}
+
+// backoffForErrorLocked keeps real faults on the existing maxBackoff (30s) curve,
+// but caps a history conflict at one second regardless of the failure count.
+func (p *sessionProjector) backoffForErrorLocked(failures int, err error) time.Duration {
+	d := p.backoffLocked(failures)
+	if isHistoryConflict(err) && d > historyConflictBackoffCap {
+		return historyConflictBackoffCap
+	}
+	return d
+}
+
 // hasNonTerminalTurn reports whether the session still has a live Turn.
 func (p *sessionProjector) hasNonTerminalTurn(ctx context.Context, id uuid.UUID) bool {
 	invs, err := p.s.store.Endpoints().ListInvocations(ctx, store.EndpointInvocationFilter{
@@ -454,7 +488,7 @@ func (p *sessionProjector) runner(e *projectorEntry) {
 		} else {
 			e.failures++
 			e.lastErr = err
-			e.nextRunAt = now.Add(p.backoffLocked(e.failures))
+			e.nextRunAt = now.Add(p.backoffForErrorLocked(e.failures, err))
 			p.markDirtyLocked(e, "retry")
 		}
 		failures := e.failures

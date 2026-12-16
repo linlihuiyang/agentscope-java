@@ -25,6 +25,7 @@ import io.agentscope.builder.web.managed.SessionEventPreviewBus;
 import io.agentscope.builder.web.managed.SessionNativeLogService;
 import io.agentscope.builder.web.managed.SessionUsageService;
 import io.agentscope.builder.web.managed.service.SessionEventLog;
+import io.agentscope.core.session.SessionLogException;
 import io.agentscope.core.util.JsonUtils;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -123,7 +124,18 @@ public final class AgentSessionEventsController {
                             long started = System.nanoTime();
                             sessions.get((String) auth.getPrincipal(), id);
                             long refreshStart = System.nanoTime();
-                            nativeLogs.refresh(id);
+                            // P1: 轮询刷新遇到导出游标冲突时降级为已提交事件，不能把 409 传播给
+                            // 控制面轮询（否则控制面进入十几秒指数退避，放大正文投递延迟）。
+                            // 严格最终屏障在 Runner/Inbox 收尾路径，不在此处，故这里 best-effort
+                            // 只影响本次读取的新鲜度，不削弱成功终态前的严格导出保证。
+                            try {
+                                nativeLogs.refresh(id);
+                            } catch (SessionLogException conflict) {
+                                log.warn(
+                                        "Polling refresh conflict for session {}: {}",
+                                        id,
+                                        conflict.toString());
+                            }
                             long refreshMs = (System.nanoTime() - refreshStart) / 1_000_000;
                             if (seq > events.highWatermark(id))
                                 throw new ResponseStatusException(
