@@ -446,14 +446,32 @@ public class SessionNativeLogService {
             }
             return;
         }
+        // ACK 经 acknowledgeAfterCommit 延迟到 afterCommit；flight 必须持有到事务收尾之后才能释放，
+        // 否则等待者 join 到 fresh 后立即读旧游标重放，撞上尚未提交的 ACK → 409 / 重复导出。
+        // afterCompletion 在 afterCommit 之后触发、提交/回滚都会触发，既不抢跑也不泄漏；
+        // 非事务上下文没有延迟 ACK，立即释放，行为与原来一致。
+        boolean deferred = false;
         try {
             work.run();
-            fresh.complete(null);
+            if (TransactionSynchronizationManager.isActualTransactionActive()) {
+                TransactionSynchronizationManager.registerSynchronization(
+                        new TransactionSynchronization() {
+                            @Override
+                            public void afterCompletion(int status) {
+                                fresh.complete(null);
+                                inFlight.remove(session, fresh);
+                            }
+                        });
+                deferred = true;
+            }
         } catch (RuntimeException | Error error) {
             fresh.completeExceptionally(error);
             throw error;
         } finally {
-            inFlight.remove(session, fresh);
+            if (!deferred) {
+                fresh.complete(null);
+                inFlight.remove(session, fresh);
+            }
         }
     }
 
@@ -469,6 +487,8 @@ public class SessionNativeLogService {
                 store.open(
                         new SessionKey(source.userId, source.agentId, source.sessionId), context);
         // One shared budget: a slow inbox must neither starve the main log nor double the latency.
+        // 串行化由 runFlight 保证；flight 持有到事务 afterCompletion（ACK 落库之后）才释放，
+        // 避免等待者读旧游标重放撞上尚未提交的 ACK。
         int remaining = REFRESH_EVENT_BUDGET;
         remaining -= export(source.sessionId, log.inbox(), sink(source.sessionId), remaining);
         if (remaining > 0) {

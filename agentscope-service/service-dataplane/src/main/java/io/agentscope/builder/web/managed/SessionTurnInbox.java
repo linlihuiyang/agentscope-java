@@ -34,6 +34,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -54,6 +56,7 @@ public final class SessionTurnInbox {
     private final ToolConfirmationCoordinator confirmations;
     private final String worker = UUID.randomUUID().toString();
     private final Set<String> active = ConcurrentHashMap.newKeySet();
+    private static final Logger LOG = LoggerFactory.getLogger(SessionTurnInbox.class);
 
     public SessionTurnInbox(
             SessionTurnCommandRepository repository,
@@ -611,8 +614,24 @@ public final class SessionTurnInbox {
             }
         }
         if (outcome == null) return null;
-        nativeLogs.refresh(row.sessionId);
+        refreshBestEffort(row.sessionId);
         return outcome.equals("suspended") ? "requires_action" : outcome;
+    }
+
+    /**
+     * 导出原生事实到公开事件是 best-effort：导出失败（如 Export cursor conflict）不能回滚 Turn
+     * 终态或中断收尾。未确认的后缀交由 SessionNativeLogService.repair() 的周期任务从实际游标重放，
+     * 不复用 Turn 的 60s 工作租约。
+     */
+    private void refreshBestEffort(String sessionId) {
+        try {
+            nativeLogs.refresh(sessionId);
+        } catch (RuntimeException error) {
+            LOG.warn(
+                    "Session {} final export pending retry via repair: {}",
+                    sessionId,
+                    error.toString());
+        }
     }
 
     private void requeue(String id) {
@@ -642,7 +661,12 @@ public final class SessionTurnInbox {
     private void finish(String id, String outcome, Throwable error) {
         try {
             var completed = repository.findById(id).orElseThrow();
-            nativeLogs.refresh(completed.sessionId);
+            // 先在事务外 best-effort 导出：最终 assistant 事实（turn/output → item.completed →
+            // TEXT_MESSAGE_END）必须先投影，事务内的 turn.completed 才能映射成 RUN_FINISHED，
+            // 保证正文先于 RUN_FINISHED。导出失败（如 409）只记日志，不能跳过下面的 Turn 终态
+            // 写入，也不能让续租停止后落到 60s 租约超时被补写成 worker_lost；未确认后缀由
+            // repair() 周期从实际游标重放。
+            refreshBestEffort(completed.sessionId);
             tx.executeWithoutResult(
                     status -> {
                         var row = repository.lockById(id).orElseThrow();

@@ -1,0 +1,224 @@
+/*
+ * Copyright 2024-2026 the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.agentscope.builder.web.managed;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import io.agentscope.builder.control.ManagedEventOutbox;
+import io.agentscope.builder.web.managed.service.DeletedSessionRegistry;
+import io.agentscope.builder.web.managed.service.SessionEventLog;
+import io.agentscope.builder.web.managed.service.SessionEventScope;
+import io.agentscope.builder.web.persistence.jpa.SessionExportSourceEntity;
+import io.agentscope.builder.web.persistence.jpa.SessionExportSourceRepository;
+import io.agentscope.core.session.InMemorySessionLogStore;
+import io.agentscope.core.session.SessionEvent;
+import io.agentscope.core.session.SessionKey;
+import io.agentscope.core.session.SessionLog;
+import java.time.Duration;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.Pageable;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.AbstractPlatformTransactionManager;
+import org.springframework.transaction.support.DefaultTransactionStatus;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/**
+ * P0-1 回归：同一 session 的并发导出必须串行化且 ACK 不交错，消除 {@code Export cursor conflict}。
+ *
+ * <p>覆盖：任务 A 在事务中导出并暂缓 afterCommit ACK；任务 B 并发触发更大批次的 refresh。验证
+ * B 等待 A 的事务收尾（而非读到旧游标），无 409、游标单调、事件全部进入投影、ACK 不重复不跳过；
+ * 另外覆盖事务回滚（不 ACK）与 ACK 失败后从实际游标重放。
+ */
+class SessionExportFlightTest {
+    private final SessionEventLog events = mock(SessionEventLog.class);
+    private final SessionExportSourceRepository sources = mock(SessionExportSourceRepository.class);
+    private InMemorySessionLogStore store;
+    private SessionLog log;
+    private SessionNativeLogService service;
+    private String sinkName;
+    private static final String SESSION = "session";
+
+    private final TransactionTemplate tx =
+            new TransactionTemplate(
+                    new AbstractPlatformTransactionManager() {
+                        @Override
+                        protected Object doGetTransaction() {
+                            return new Object();
+                        }
+
+                        @Override
+                        protected void doBegin(Object transaction, TransactionDefinition def) {}
+
+                        @Override
+                        protected void doCommit(DefaultTransactionStatus status) {}
+
+                        @Override
+                        protected void doRollback(DefaultTransactionStatus status) {}
+                    });
+
+    @BeforeEach
+    void prepare() {
+        store = new InMemorySessionLogStore();
+        log = store.open(new SessionKey("user", "agent", SESSION), null);
+        var source = new SessionExportSourceEntity();
+        source.sessionId = SESSION;
+        source.userId = "user";
+        source.agentId = "agent";
+        when(sources.findById(SESSION)).thenReturn(Optional.of(source));
+        when(sources.findAll(any(Pageable.class))).thenReturn(new PageImpl<>(List.of(source)));
+        service =
+                new SessionNativeLogService(
+                        store,
+                        events,
+                        sources,
+                        new DeletedSessionRegistry(),
+                        mock(ManagedEventOutbox.class));
+        sinkName = service.sink(SESSION).name();
+    }
+
+    @Test
+    void concurrentRefreshWaitsForInFlightAckAndProgressesMonotonically() throws Exception {
+        // 先提交 3 条原生 run/start 事件
+        appendRunStarts(3);
+
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        CountDownLatch firstHoldsFlight = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        CountDownLatch secondDone = new CountDownLatch(1);
+
+        // 用真实 sink 采集进入投影的事件 id
+        Set<String> projected = ConcurrentHashMap.newKeySet();
+        when(events.appendIdempotentScoped(
+                        eq(SESSION),
+                        anyString(),
+                        anyMap(),
+                        anyString(),
+                        eq(SessionEventScope.NONE)))
+                .thenAnswer(
+                        call -> {
+                            projected.add(call.getArgument(3));
+                            return null;
+                        });
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            // 任务 A：事务中 refresh，暂缓 afterCommit ACK，直到 releaseFirst 放行
+            pool.submit(
+                    () -> {
+                        try {
+                            tx.executeWithoutResult(
+                                    status -> {
+                                        service.refresh(SESSION);
+                                        firstHoldsFlight.countDown();
+                                        try {
+                                            releaseFirst.await(5, TimeUnit.SECONDS);
+                                        } catch (InterruptedException e) {
+                                            Thread.currentThread().interrupt();
+                                        }
+                                    });
+                        } catch (Throwable t) {
+                            failure.compareAndSet(null, t);
+                        }
+                    });
+
+            assertThat(firstHoldsFlight.await(5, TimeUnit.SECONDS)).isTrue();
+            // 此刻 A 持有 flight 且 ACK 尚未提交，游标仍为 0
+            assertThat(log.exportCursor(sinkName)).isZero();
+
+            // 任务 B：并发 refresh。它必须等待 A 收尾后才拿到 flight，并重新读游标导出。
+            pool.submit(
+                    () -> {
+                        try {
+                            service.refresh(SESSION);
+                        } catch (Throwable t) {
+                            failure.compareAndSet(null, t);
+                        } finally {
+                            secondDone.countDown();
+                        }
+                    });
+
+            Thread.sleep(150);
+            // B 仍在等 flight，不会抢跑读到旧游标
+            assertThat(log.exportCursor(sinkName)).isZero();
+            releaseFirst.countDown();
+
+            assertThat(secondDone.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(failure.get()).isNull();
+            // A 提交 ACK 后 B 从实际游标重放；最终游标单调推进到全部事件，无冲突
+            assertThat(log.exportCursor(sinkName)).isEqualTo(3L);
+            assertThat(projected).containsExactlyInAnyOrder("e-1", "e-2", "e-3");
+            // 每个原生事件只入投影一次（幂等 sink 由 appendIdempotentScoped 保证语义，
+            // 这里断言无重复 ACK 导致的游标跳变）
+            verify(events, atLeast(3))
+                    .appendIdempotentScoped(
+                            eq(SESSION),
+                            anyString(),
+                            anyMap(),
+                            anyString(),
+                            eq(SessionEventScope.NONE));
+        } finally {
+            releaseFirst.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void rolledBackAckIsNotAppliedAndRepairReplaysFromActualCursor() {
+        appendRunStarts(1);
+        tx.executeWithoutResult(
+                status -> {
+                    service.refresh(SESSION);
+                    status.setRollbackOnly();
+                });
+        // 回滚：afterCommit 不执行，游标保持 0
+        assertThat(log.exportCursor(sinkName)).isZero();
+        service.repair();
+        assertThat(log.exportCursor(sinkName)).isEqualTo(1L);
+    }
+
+    private void appendRunStarts(int n) {
+        var writer = log.acquire("writer", Duration.ofMinutes(1));
+        for (int i = 1; i <= n; i++) {
+            log.commit(
+                    writer,
+                    "commit-" + i,
+                    i - 1,
+                    List.of(
+                            new SessionEvent(
+                                    1, "e-" + i, i, i, "run/start", null, "turn", true, "{}")));
+        }
+        log.release(writer);
+    }
+}

@@ -400,7 +400,16 @@ public final class JournalSessionLog implements SessionLog {
             var value = storage.read(key);
             long current = value == null ? 0 : parse(value.bytes(), Long.class);
             if (current >= next) return;
-            if (current != expected) throw new SessionLogException("Export cursor conflict");
+            if (current != expected) {
+                // current < next 且 current != expected ⇒ current < expected：存在更早的 ACK 尚未
+                // 确认。重读一次游标，吸收「另一个 drain 刚好提交 ACK」的竞争；若重读后已追上则
+                // 幂等返回。若仍落后，抛出冲突——绝不推进到 next 跳过未确认后缀，由 repair 从
+                // 实际游标重放未确认部分（异常不能被吞掉）。
+                var reread = storage.read(key);
+                long latest = reread == null ? 0 : parse(reread.bytes(), Long.class);
+                if (latest >= next) return;
+                throw new SessionLogException("Export cursor conflict");
+            }
             if (storage.compareAndSet(key, value == null ? 0 : value.version(), bytes(next)))
                 return;
         }
