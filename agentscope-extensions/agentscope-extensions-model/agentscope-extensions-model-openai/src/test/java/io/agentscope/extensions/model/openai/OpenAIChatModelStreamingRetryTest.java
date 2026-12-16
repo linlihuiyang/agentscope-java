@@ -74,6 +74,36 @@ class OpenAIChatModelStreamingRetryTest {
     }
 
     @Test
+    void defaultsToOnePostAndDoesNotRetryAmbiguousResponsesWithAnExplicitBudget() {
+        var model =
+                OpenAIChatModel.builder().apiKey("test-key").modelName("gpt-4").stream(true)
+                        .baseUrl(mockServer.url("/").toString())
+                        .build();
+        mockServer.enqueue(rateLimitResponse());
+        mockServer.enqueue(
+                new MockResponse()
+                        .setResponseCode(503)
+                        .setHeader("Retry-After", "0")
+                        .setBody("{}"));
+        mockServer.enqueue(successStreamResponse("next"));
+
+        StepVerifier.create(model.stream(List.of(singleUserMessage()), null, null))
+                .expectError()
+                .verify(Duration.ofSeconds(5));
+        assertEquals(1, mockServer.getRequestCount());
+
+        StepVerifier.create(model.stream(List.of(singleUserMessage()), null, retryOptions()))
+                .expectError()
+                .verify(Duration.ofSeconds(5));
+        assertEquals(2, mockServer.getRequestCount());
+
+        StepVerifier.create(model.stream(List.of(singleUserMessage()), null, null))
+                .expectNextCount(1)
+                .verifyComplete();
+        assertEquals(3, mockServer.getRequestCount());
+    }
+
+    @Test
     @DisplayName("Streaming 429 exhausts retries and re-issues HTTP request each time")
     void streaming429ExhaustsRetriesAndReissuesEachRequest() {
         AtomicInteger requestCount = startAlways429Server();
@@ -207,8 +237,8 @@ class OpenAIChatModelStreamingRetryTest {
     }
 
     @Test
-    @DisplayName("Truncated stream retries with default retry predicate before visible content")
-    void truncatedStreamRetriesBeforeVisibleContent() {
+    @DisplayName("Truncated stream is not replayed even with an explicit retry budget")
+    void truncatedStreamIsNotRetriedWithExplicitBudget() {
         AtomicInteger requestCount = new AtomicInteger(0);
         mockServer.setDispatcher(
                 new Dispatcher() {
@@ -222,14 +252,12 @@ class OpenAIChatModelStreamingRetryTest {
 
         OpenAIChatModel model = buildStreamingModel(new OkHttpTransport());
 
-        List<ChatResponse> responses =
-                model.stream(List.of(singleUserMessage()), null, retryableErrorOptions())
-                        .collectList()
-                        .block(Duration.ofSeconds(10));
+        StepVerifier.create(
+                        model.stream(List.of(singleUserMessage()), null, retryableErrorOptions()))
+                .expectError()
+                .verify(Duration.ofSeconds(10));
 
-        assertEquals(2, requestCount.get());
-        assertTrue(responses != null && !responses.isEmpty(), "Expected at least one response");
-        assertEquals("hello", firstText(responses.get(0)));
+        assertEquals(1, requestCount.get(), "An ambiguous truncated stream must not be replayed");
     }
 
     @Test
