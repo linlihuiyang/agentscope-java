@@ -57,6 +57,8 @@ curl --fail-with-body -sS -X POST "$SESSION_URL/turns/$TURN_ID/cancel" \
   -H "X-API-Key: $AGENTSCOPE_API_KEY" -H 'Idempotency-Key: cancel-001'
 ```
 
+Managed Agent 的 Turn 以 `failed` 结束后，仍会阻塞同一 Session 中后续的 Turn。当它的 `available_commands` 包含 `cancel` 时，提交 `/cancel` 即可丢弃该 Turn。Turn 仍保持 `failed` 状态，不会重复执行任何工具调用，排队中的下一个 Turn 随后可以开始。
+
 当 `/turns/{turnId}/capabilities` 的 `available_commands` 包含 `resume` 时，可以向同一路径下的 `/resume` 提交恢复命令。恢复保留原 Turn ID，并从已保存的状态继续。若任务仍在等待用户答复，应先处理待办；若工具调用结果未知，应先核实结果。不要把恢复当成重新提交任务的通用替代品。
 
 公开 `error_code` 为 `final_export_failed` 的 Turn 已完成模型运行，但最终正文在截止时间内未能导出。对它调用恢复会返回 `409 Conflict`：重放原始输入会重复模型输出和工具副作用，因此应提交新的 Turn 来重试。其 Session 处于 `idle` 仅表示可以接收新的 Turn，并不代表该 Turn 成功。若后续修复补发了正文，该 Turn 仍保持 `failed`，已公开的正文会被保留，绝不翻转为成功。

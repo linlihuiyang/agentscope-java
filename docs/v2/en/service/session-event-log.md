@@ -57,6 +57,8 @@ curl --fail-with-body -sS -X POST "$SESSION_URL/turns/$TURN_ID/cancel" \
   -H "X-API-Key: $AGENTSCOPE_API_KEY" -H 'Idempotency-Key: cancel-001'
 ```
 
+A Managed Agent Turn that ends `failed` still holds later Turns in its Session. When its `available_commands` includes `cancel`, submit `/cancel` to discard it. The Turn keeps the `failed` status, no tool call is repeated, and the next queued Turn can start.
+
 When `available_commands` from `/turns/{turnId}/capabilities` includes `resume`, submit to that Turn's `/resume` path. Resumption retains the Turn ID and continues from persisted state. Answer pending actions first, and reconcile uncertain tool results before continuing. Resume is not a general replacement for submitting a new task.
 
 A Turn whose public `error_code` is `final_export_failed` finished its model run, but the final body could not be exported before the deadline. Resuming that Turn returns `409 Conflict`: replaying the original input would repeat the model output and tool side effects, so retry by submitting a new Turn. Its Session is `idle`, which only means it accepts another Turn, not that this Turn succeeded. If a later repair publishes the body, the Turn remains `failed` and the visible body is retained; it is never flipped to success.
