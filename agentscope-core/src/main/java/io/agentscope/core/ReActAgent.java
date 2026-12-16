@@ -874,12 +874,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         SessionRecorder recorder = SessionRecorder.from(context);
         try {
             SessionExecution execution = SessionExecution.from(context);
-            if (execution != null) execution.close(recorder);
+            // Legacy-history mode attaches a SessionExecution without a SessionRecorder; the
+            // journal bookkeeping is simply absent there (#3771).
+            if (execution != null && recorder != null) execution.close(recorder);
         } catch (Throwable cleanup) {
             error.addSuppressed(cleanup);
         }
         try {
-            recorder.close();
+            if (recorder != null) recorder.close();
         } catch (Throwable cleanup) {
             error.addSuppressed(cleanup);
         }
@@ -2733,11 +2735,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             return work.flatMap(
                     result -> {
                         SessionExecution execution = SessionExecution.from(rc);
+                        SessionRecorder recorder = SessionRecorder.from(rc);
+                        // Legacy-history mode attaches a SessionExecution without a
+                        // SessionRecorder; there is no journal to continue or close (#3771).
                         if (execution == null
+                                || recorder == null
                                 || !SessionRecorder.outcome(result.getGenerateReason())
                                         .equals("completed")) return Mono.just(result);
-                        return Mono.fromCallable(
-                                        () -> execution.continueOrClose(SessionRecorder.from(rc)))
+                        return Mono.fromCallable(() -> execution.continueOrClose(recorder))
                                 .subscribeOn(Schedulers.boundedElastic())
                                 .flatMap(
                                         again ->
@@ -2780,7 +2785,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             () -> {
                                                 SessionExecution execution =
                                                         SessionExecution.from(rc);
-                                                if (execution != null)
+                                                // Legacy-history mode attaches a
+                                                // SessionExecution without a SessionRecorder;
+                                                // beforeStep's journal bookkeeping needs one
+                                                // (#3771).
+                                                if (execution != null && recorder != null)
                                                     execution.beforeStep(recorder, state);
                                             })
                                     .subscribeOn(Schedulers.boundedElastic()))
@@ -3105,14 +3114,16 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                         }
 
                                                         List<AgentEvent> events = new ArrayList<>();
-                                                        for (ContentBlock block :
-                                                                chunk.getContent()) {
-                                                            emitBlockEvents(
-                                                                    block,
-                                                                    context,
-                                                                    blockLifecycle,
-                                                                    withToolEvents,
-                                                                    events);
+                                                        for (Msg msg : chunkMsgs) {
+                                                            for (ContentBlock block :
+                                                                    msg.getContent()) {
+                                                                emitBlockEvents(
+                                                                        block,
+                                                                        context,
+                                                                        blockLifecycle,
+                                                                        withToolEvents,
+                                                                        events);
+                                                            }
                                                         }
                                                         return Flux.fromIterable(events);
                                                     }));
@@ -3156,7 +3167,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 }
             } else if (withToolEvents && block instanceof ToolUseBlock tub) {
                 String toolId = resolveToolCallId(tub, context);
-                String toolName = tub.getName();
+                ToolUseBlock accumulated = context.getAccumulatedToolCall(toolId);
+                String toolName = accumulated != null ? accumulated.getName() : tub.getName();
                 blockLifecycle.startToolCall(toolId, toolName, events);
                 if (tub.getContent() != null && !tub.getContent().isEmpty()) {
                     events.add(
