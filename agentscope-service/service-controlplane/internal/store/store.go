@@ -190,6 +190,11 @@ type KVRepository interface {
 	// instead of scanning and skipping offset rows, so callers that page a
 	// large namespace pay one query per page rather than one query per item.
 	SearchAfter(ctx context.Context, tenant, nsPath, afterKey string, limit int) ([]*KVItem, error)
+	// WithinTx runs fn with a KVRepository bound to one transaction. Every read
+	// and write inside fn shares the transaction, so writes are visible to later
+	// reads in the same fn and commit together. Postgres uses one DB transaction
+	// (one commit / one WAL flush); memory has no transaction and runs fn directly.
+	WithinTx(ctx context.Context, fn func(KVRepository) error) error
 }
 
 // LockRepository is the hosted SandboxExecutionGuard backend (TTL leases).

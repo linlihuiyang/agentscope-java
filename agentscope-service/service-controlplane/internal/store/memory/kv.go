@@ -171,3 +171,9 @@ func cloneKVItem(item *store.KVItem) *store.KVItem {
 	}
 	return &cp
 }
+
+// WithinTx runs fn directly: the memory backend has no transaction, and the
+// journal's outer WithSessionLock already serializes writers.
+func (r *kvRepo) WithinTx(_ context.Context, fn func(store.KVRepository) error) error {
+	return fn(r)
+}

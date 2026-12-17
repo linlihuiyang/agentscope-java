@@ -175,6 +175,69 @@ type countingStore struct {
 
 func (s countingStore) KV() store.KVRepository { return s.kv }
 
+// txTrackingKV records that AppendBatch routes the whole batch through one
+// WithinTx and performs every write against the tx-bound repository, not the
+// outer one. It mirrors the postgres behavior that one commit serves the batch.
+type txTrackingKV struct {
+	store.KVRepository
+	withinTxCalls int
+	txPuts        int
+}
+
+func (c *txTrackingKV) WithinTx(ctx context.Context, fn func(store.KVRepository) error) error {
+	c.withinTxCalls++
+	tx := &txCountingKV{KVRepository: c.KVRepository, owner: c}
+	return fn(tx)
+}
+
+type txCountingKV struct {
+	store.KVRepository
+	owner *txTrackingKV
+}
+
+func (c *txCountingKV) Put(ctx context.Context, tenant, nsPath, key string, value json.RawMessage) (int64, error) {
+	c.owner.txPuts++
+	return c.KVRepository.Put(ctx, tenant, nsPath, key, value)
+}
+
+type txTrackingStore struct {
+	store.Store
+	kv *txTrackingKV
+}
+
+func (s txTrackingStore) KV() store.KVRepository { return s.kv }
+
+func TestAppendBatchRunsWholeBatchInOneTransaction(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Config{Driver: store.DriverMemory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tracking := &txTrackingKV{KVRepository: st.KV()}
+	j := Journal{Store: txTrackingStore{Store: st, kv: tracking}, Tenant: "t", InvocationID: uuid.New()}
+
+	batch := make([]BatchEvent, 0, checkpointInterval+2)
+	for n := 0; n < checkpointInterval+2; n++ {
+		batch = append(batch, BatchEvent{Source: fmt.Sprint(n), Type: "item.delta", Data: map[string]any{"n": n}})
+	}
+	events, err := j.AppendBatch(ctx, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != len(batch) {
+		t.Fatalf("appended %d events, want %d", len(events), len(batch))
+	}
+	if tracking.withinTxCalls != 1 {
+		t.Fatalf("WithinTx called %d times, want 1 (whole batch in one tx)", tracking.withinTxCalls)
+	}
+	// Two Puts per new event (body + receipt) + head + snapshot checkpoint.
+	wantPuts := len(batch)*2 + 2
+	if tracking.txPuts != wantPuts {
+		t.Fatalf("tx Puts = %d, want %d (all writes inside the tx)", tracking.txPuts, wantPuts)
+	}
+}
+
 func TestJournalEventsReadsPageWithOneRangeQuery(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, store.Config{Driver: store.DriverMemory})

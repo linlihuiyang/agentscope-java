@@ -93,7 +93,7 @@ func Open(ctx context.Context, cfg store.Config) (store.Store, error) {
 	s.metrics = &metricsRepo{pool: pool}
 	s.transcriptIndex = &transcriptIndexRepo{pool: pool}
 	s.commands = &commandRepo{pool: pool}
-	s.kv = &kvRepo{pool: pool}
+	s.kv = &kvRepo{db: pool, pool: pool}
 	s.locks = &lockRepo{pool: pool}
 	s.snapshots = &snapshotRepo{pool: pool}
 	s.bus = &busRepo{pool: pool}

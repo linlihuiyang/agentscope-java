@@ -101,8 +101,12 @@ func Position(id uuid.UUID, cursor string) (int64, error) {
 	return n, nil
 }
 func (j Journal) load(ctx context.Context) (*head, error) {
+	return j.loadWith(ctx, j.Store.KV())
+}
+
+func (j Journal) loadWith(ctx context.Context, kv store.KVRepository) (*head, error) {
 	h := &head{}
-	item, err := j.Store.KV().Get(ctx, j.Tenant, j.path(), "head")
+	item, err := kv.Get(ctx, j.Tenant, j.path(), "head")
 	if errors.Is(err, store.ErrNotFound) {
 		return h, nil
 	}
@@ -118,8 +122,12 @@ func (j Journal) load(ctx context.Context) (*head, error) {
 // Snapshot replays at most one checkpoint interval. Writers only rewrite the
 // full view every 64 events, avoiding a full transcript write per token delta.
 func (j Journal) snapshotAt(ctx context.Context, sequence int64) (Snapshot, error) {
+	return j.snapshotAtWith(ctx, j.Store.KV(), sequence)
+}
+
+func (j Journal) snapshotAtWith(ctx context.Context, kv store.KVRepository, sequence int64) (Snapshot, error) {
 	checkpoint := snapshotCheckpoint{Snapshot: emptySnapshot(j.InvocationID)}
-	row, err := j.Store.KV().Get(ctx, j.Tenant, j.path(), "snapshot")
+	row, err := kv.Get(ctx, j.Tenant, j.path(), "snapshot")
 	if err == nil {
 		if err = json.Unmarshal(row.Value, &checkpoint); err != nil {
 			return Snapshot{}, err
@@ -131,7 +139,7 @@ func (j Journal) snapshotAt(ctx context.Context, sequence int64) (Snapshot, erro
 		return Snapshot{}, store.ErrConflict
 	}
 	for n := checkpoint.Sequence + 1; n <= sequence; n++ {
-		event, err := j.event(ctx, n)
+		event, err := j.eventWith(ctx, kv, n)
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -163,16 +171,20 @@ type BatchEvent struct {
 // appendLocked applies one event while the caller holds the journal lock and
 // advances h only when a new event is committed.
 func (j Journal) appendLocked(ctx context.Context, h *head, source, eventType string, data map[string]any) (*PublicEvent, error) {
+	return j.appendLockedWith(ctx, j.Store.KV(), h, source, eventType, data)
+}
+
+func (j Journal) appendLockedWith(ctx context.Context, kv store.KVRepository, h *head, source, eventType string, data map[string]any) (*PublicEvent, error) {
 	id := uuid.NewSHA1(j.InvocationID, []byte(source)).String()
 	indexKey := "source/" + id
-	if item, err := j.Store.KV().Get(ctx, j.Tenant, j.path(), indexKey); err == nil {
+	if item, err := kv.Get(ctx, j.Tenant, j.path(), indexKey); err == nil {
 		var receipt sourceReceipt
 		if json.Unmarshal(item.Value, &receipt) == nil && receipt.Sequence <= h.Sequence {
 			n := receipt.Sequence
 			if n <= h.Floor && receipt.Pruned {
 				return &PublicEvent{SchemaVersion: 1, ID: id, Type: eventType, InvocationID: j.InvocationID.String(), Cursor: Cursor(j.InvocationID, n), Sequence: n}, nil
 			}
-			result, err := j.event(ctx, n)
+			result, err := j.eventWith(ctx, kv, n)
 			if err != nil && !(errors.Is(err, store.ErrNotFound) && n <= h.Floor) {
 				return nil, err
 			}
@@ -189,11 +201,11 @@ func (j Journal) appendLocked(ctx context.Context, h *head, source, eventType st
 	if err != nil {
 		return nil, err
 	}
-	if _, err = j.Store.KV().Put(ctx, j.Tenant, j.path()+"/events", fmt.Sprintf("%020d", n), raw); err != nil {
+	if _, err = kv.Put(ctx, j.Tenant, j.path()+"/events", fmt.Sprintf("%020d", n), raw); err != nil {
 		return nil, err
 	}
 	raw, _ = json.Marshal(sourceReceipt{Sequence: n})
-	if _, err = j.Store.KV().Put(ctx, j.Tenant, j.path(), indexKey, raw); err != nil {
+	if _, err = kv.Put(ctx, j.Tenant, j.path(), indexKey, raw); err != nil {
 		return nil, err
 	}
 	h.Sequence = n
@@ -209,47 +221,53 @@ func (j Journal) Append(ctx context.Context, source, eventType string, data map[
 }
 
 // AppendBatch commits events in order under a single journal lock, so a
-// projection pass pays one lock acquisition instead of one per event.
+// projection pass pays one lock acquisition instead of one per event. The
+// whole batch — events, receipts, head and checkpoint snapshot — runs in one
+// KV transaction: one commit / one WAL flush instead of one autocommit per Put.
+// Read-your-own-writes inside the tx lets snapshot replay see events appended
+// earlier in this same batch.
 func (j Journal) AppendBatch(ctx context.Context, batch []BatchEvent) ([]*PublicEvent, error) {
 	if len(batch) == 0 {
 		return nil, nil
 	}
 	results := make([]*PublicEvent, len(batch))
 	err := j.Store.WithSessionLock(ctx, "service-journal:"+j.InvocationID.String(), func(ctx context.Context) error {
-		h, err := j.load(ctx)
-		if err != nil {
-			return err
-		}
-		start := h.Sequence
-		for i, item := range batch {
-			if results[i], err = j.appendLocked(ctx, h, item.Source, item.Type, item.Data); err != nil {
+		return j.Store.KV().WithinTx(ctx, func(kv store.KVRepository) error {
+			h, err := j.loadWith(ctx, kv)
+			if err != nil {
 				return err
 			}
-		}
-		if h.Sequence == start {
+			start := h.Sequence
+			for i, item := range batch {
+				if results[i], err = j.appendLockedWith(ctx, kv, h, item.Source, item.Type, item.Data); err != nil {
+					return err
+				}
+			}
+			if h.Sequence == start {
+				return nil
+			}
+			raw, err := json.Marshal(h)
+			if err != nil {
+				return err
+			}
+			if _, err = kv.Put(ctx, j.Tenant, j.path(), "head", raw); err != nil {
+				return err
+			}
+			if cp := h.Sequence / checkpointInterval * checkpointInterval; cp > start {
+				snapshot, err := j.snapshotAtWith(ctx, kv, cp)
+				if err != nil {
+					return err
+				}
+				raw, err = json.Marshal(snapshotCheckpoint{Sequence: cp, Snapshot: snapshot})
+				if err != nil {
+					return err
+				}
+				if _, err = kv.Put(ctx, j.Tenant, j.path(), "snapshot", raw); err != nil {
+					return err
+				}
+			}
 			return nil
-		}
-		raw, err := json.Marshal(h)
-		if err != nil {
-			return err
-		}
-		if _, err = j.Store.KV().Put(ctx, j.Tenant, j.path(), "head", raw); err != nil {
-			return err
-		}
-		if cp := h.Sequence / checkpointInterval * checkpointInterval; cp > start {
-			snapshot, err := j.snapshotAt(ctx, cp)
-			if err != nil {
-				return err
-			}
-			raw, err = json.Marshal(snapshotCheckpoint{Sequence: cp, Snapshot: snapshot})
-			if err != nil {
-				return err
-			}
-			if _, err = j.Store.KV().Put(ctx, j.Tenant, j.path(), "snapshot", raw); err != nil {
-				return err
-			}
-		}
-		return nil
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -282,7 +300,11 @@ func (e *Emitter) Flush(ctx context.Context) error {
 	return nil
 }
 func (j Journal) event(ctx context.Context, n int64) (*PublicEvent, error) {
-	item, err := j.Store.KV().Get(ctx, j.Tenant, j.path()+"/events", fmt.Sprintf("%020d", n))
+	return j.eventWith(ctx, j.Store.KV(), n)
+}
+
+func (j Journal) eventWith(ctx context.Context, kv store.KVRepository, n int64) (*PublicEvent, error) {
+	item, err := kv.Get(ctx, j.Tenant, j.path()+"/events", fmt.Sprintf("%020d", n))
 	if err != nil {
 		return nil, err
 	}

@@ -21,13 +21,24 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/store"
 )
 
+// kvQuerier is implemented by both *pgxpool.Pool and pgx.Tx. Binding a kvRepo
+// to a Tx makes its reads see its own uncommitted writes, which is required by
+// journal AppendBatch: snapshot replay reads events written earlier in the same batch.
+type kvQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
 type kvRepo struct {
-	pool *pgxpool.Pool
+	db   kvQuerier
+	pool *pgxpool.Pool // root pool used by WithinTx to begin one transaction
 }
 
 func escapeLike(s string) string {
@@ -39,7 +50,7 @@ func escapeLike(s string) string {
 
 func (r *kvRepo) Get(ctx context.Context, tenant, nsPath, key string) (*store.KVItem, error) {
 	item := &store.KVItem{}
-	err := r.pool.QueryRow(ctx, `
+	err := r.db.QueryRow(ctx, `
 		SELECT item_key, value, version, ns_path
 		FROM dp_kv WHERE tenant=$1 AND ns_path=$2 AND item_key=$3`,
 		tenant, nsPath, key,
@@ -55,7 +66,7 @@ func (r *kvRepo) Get(ctx context.Context, tenant, nsPath, key string) (*store.KV
 
 func (r *kvRepo) Put(ctx context.Context, tenant, nsPath, key string, value json.RawMessage) (int64, error) {
 	var ver int64
-	err := r.pool.QueryRow(ctx, `
+	err := r.db.QueryRow(ctx, `
 		INSERT INTO dp_kv (tenant, ns_path, item_key, value, version, updated_at)
 		VALUES ($1, $2, $3, $4, 1, now())
 		ON CONFLICT (tenant, ns_path, item_key) DO UPDATE
@@ -71,7 +82,7 @@ func (r *kvRepo) Put(ctx context.Context, tenant, nsPath, key string, value json
 func (r *kvRepo) PutIfVersion(ctx context.Context, tenant, nsPath, key string, value json.RawMessage, expectedVersion int64) (int64, bool, error) {
 	if expectedVersion == 0 {
 		var ver int64
-		err := r.pool.QueryRow(ctx, `
+		err := r.db.QueryRow(ctx, `
 			INSERT INTO dp_kv (tenant, ns_path, item_key, value, version, updated_at)
 			VALUES ($1, $2, $3, $4, 1, now())
 			ON CONFLICT (tenant, ns_path, item_key) DO NOTHING
@@ -92,7 +103,7 @@ func (r *kvRepo) PutIfVersion(ctx context.Context, tenant, nsPath, key string, v
 	}
 
 	var ver int64
-	err := r.pool.QueryRow(ctx, `
+	err := r.db.QueryRow(ctx, `
 		UPDATE dp_kv
 		SET value=$4, version=version+1, updated_at=now()
 		WHERE tenant=$1 AND ns_path=$2 AND item_key=$3 AND version=$5
@@ -113,7 +124,7 @@ func (r *kvRepo) PutIfVersion(ctx context.Context, tenant, nsPath, key string, v
 }
 
 func (r *kvRepo) Delete(ctx context.Context, tenant, nsPath, key string) error {
-	_, err := r.pool.Exec(ctx, `
+	_, err := r.db.Exec(ctx, `
 		DELETE FROM dp_kv WHERE tenant=$1 AND ns_path=$2 AND item_key=$3`,
 		tenant, nsPath, key)
 	return err
@@ -128,7 +139,7 @@ func (r *kvRepo) Search(ctx context.Context, tenant, nsPath string, limit, offse
 	}
 	// Exact ns_path OR child namespaces (ns_path + \x1f + ...). Escape LIKE wildcards.
 	likePat := escapeLike(nsPath) + string([]byte{0x1f}) + "%"
-	rows, err := r.pool.Query(ctx, `
+	rows, err := r.db.Query(ctx, `
 		SELECT item_key, value, version, ns_path
 		FROM dp_kv
 		WHERE tenant=$1 AND (ns_path = $2 OR ns_path LIKE $3 ESCAPE E'\\')
@@ -157,7 +168,7 @@ func (r *kvRepo) SearchAfter(ctx context.Context, tenant, nsPath, afterKey strin
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := r.pool.Query(ctx, `
+	rows, err := r.db.Query(ctx, `
 		SELECT item_key, value, version, ns_path
 		FROM dp_kv
 		WHERE tenant=$1 AND ns_path=$2 AND item_key > $3
@@ -177,4 +188,20 @@ func (r *kvRepo) SearchAfter(ctx context.Context, tenant, nsPath, afterKey strin
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+// WithinTx runs fn against a single DB transaction and commits once. All KV
+// reads and writes inside fn share the tx, so a write is visible to a later
+// read (read-your-own-writes) and the whole batch costs one WAL flush instead
+// of one autocommit per Put.
+func (r *kvRepo) WithinTx(ctx context.Context, fn func(store.KVRepository) error) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed
+	if err = fn(&kvRepo{db: tx, pool: r.pool}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
