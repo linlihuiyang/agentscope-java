@@ -348,7 +348,11 @@ public final class JournalSessionLog implements SessionLog {
         // One round-trip per journal instead of one per segment: bulk-load the committed
         // segments up front when the backend can list and batch-read, and walk the commit
         // chain in memory. Backends without discovery fall back to per-segment reads.
-        Map<String, AtomicSessionStorage.Value> loadedSegments = loadCommitSegments();
+        // HOTFIX (incident 2026-12-17): StoreSessionStorage.listPaths() paginates the
+        // whole shared namespace (prefix filter is client-side) and readAll() falls back
+        // to N+1 reads. Bulk loading costs ~40s per /events poll and saturates Hikari.
+        // Passing null uses the original per-segment read along the commit chain.
+        Map<String, AtomicSessionStorage.Value> loadedSegments = null;
         var ids = new ArrayDeque<String>();
         var seen = new HashSet<String>();
         long expected = head.seq();
