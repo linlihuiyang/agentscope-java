@@ -156,4 +156,43 @@ class JdbcStoreH2Test {
         assertEquals("key1", page.get(0).key());
         assertEquals("key2", page.get(1).key());
     }
+
+    @Test
+    @DisplayName("listKeys lists only exact-namespace keys under the prefix in order")
+    void listKeysFiltersByExactNamespaceAndPrefix() {
+        List<String> ns = List.of("parent");
+        store.put(ns, "grp/a1", Map.of("v", 1));
+        store.put(ns, "grp/a2", Map.of("v", 2));
+        store.put(ns, "grp/b1", Map.of("v", 3));
+        store.put(ns, "other", Map.of("v", 4));
+        store.put(List.of("parent", "child"), "grp/a3", Map.of("v", 5));
+
+        assertEquals(List.of("grp/a1", "grp/a2"), store.listKeys(ns, "grp/a", null, 10));
+        assertEquals(List.of("grp/a1", "grp/a2", "grp/b1"), store.listKeys(ns, "grp/", null, 10));
+    }
+
+    @Test
+    @DisplayName("listKeys continuation page is strictly after the cursor")
+    void listKeysContinuationSkipsCursor() {
+        List<String> ns = List.of("ns");
+        for (int i = 0; i < 5; i++) {
+            store.put(ns, "key" + i, Map.of("v", i));
+        }
+
+        assertEquals(List.of("key0", "key1", "key2"), store.listKeys(ns, "key", null, 3));
+        assertEquals(List.of("key3", "key4"), store.listKeys(ns, "key", "key2", 3));
+        assertEquals(List.of(), store.listKeys(ns, "key", "key4", 3));
+    }
+
+    @Test
+    @DisplayName("listKeys enforces limit and empty prefix")
+    void listKeysLimitAndEmptyPrefix() {
+        List<String> ns = List.of("ns");
+        store.put(ns, "a", Map.of("v", 1));
+        store.put(ns, "b", Map.of("v", 2));
+
+        assertEquals(List.of("a"), store.listKeys(ns, "", null, 1));
+        assertEquals(List.of("a", "b"), store.listKeys(ns, "", null, 10));
+        assertFalse(store.listKeys(ns, "missing/", null, 10).iterator().hasNext());
+    }
 }

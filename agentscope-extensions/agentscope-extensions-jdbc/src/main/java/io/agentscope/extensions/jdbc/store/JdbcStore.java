@@ -176,6 +176,55 @@ public class JdbcStore implements BaseStore {
     }
 
     @Override
+    public List<String> listKeys(
+            List<String> namespace, String keyPrefix, String afterKey, int limit) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        BoundSql boundSql =
+                dialect.storeListKeys(
+                        namespacePath(namespace),
+                        afterKey == null ? keyPrefix : afterKey,
+                        prefixUpperBound(keyPrefix),
+                        afterKey != null,
+                        limit);
+        List<String> result = new ArrayList<>();
+        try (Connection c = dataSource.getConnection();
+                PreparedStatement ps = c.prepareStatement(boundSql.sql())) {
+            bindParams(ps, boundSql.params());
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    result.add(rs.getString(1));
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("JdbcStore listKeys failed", e);
+        }
+        return result;
+    }
+
+    /**
+     * Exclusive upper bound of a prefix in code-point (C collation) order. Null means unbounded.
+     * Surrogate code points are skipped because they cannot occur in stored UTF-8 keys.
+     */
+    private static String prefixUpperBound(String prefix) {
+        if (prefix.isEmpty()) {
+            return null;
+        }
+        int end = prefix.length();
+        int cp = prefix.codePointBefore(end);
+        int cpStart = end - Character.charCount(cp);
+        int next = cp + 1;
+        if (next > Character.MAX_CODE_POINT) {
+            return prefixUpperBound(prefix.substring(0, cpStart));
+        }
+        if (next >= Character.MIN_SURROGATE && next <= Character.MAX_SURROGATE) {
+            next = Character.MAX_SURROGATE + 1;
+        }
+        return prefix.substring(0, cpStart) + new String(Character.toChars(next));
+    }
+
+    @Override
     public void delete(List<String> namespace, String key) {
         validateKey(key);
         BoundSql boundSql = dialect.storeDelete(namespacePath(namespace), key);

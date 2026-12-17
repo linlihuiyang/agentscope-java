@@ -227,6 +227,26 @@ class DialectSqlTests {
     }
 
     @Test
+    @DisplayName(
+            "Postgres storeListKeys projects only item_key and uses C collation for range and"
+                    + " order")
+    void postgresStoreListKeys() {
+        var first = new PostgresDialect().storeListKeys("ns/", "agents/a", null, false, 256);
+        assertEquals(
+                "SELECT item_key FROM agentscope_store WHERE namespace_path = ?"
+                        + " AND item_key COLLATE \"C\" >= ?"
+                        + " ORDER BY item_key COLLATE \"C\" LIMIT ?",
+                first.sql());
+        assertFalse(first.sql().contains("value_json"));
+        assertEquals(3, first.params().size());
+
+        var next = new PostgresDialect().storeListKeys("ns/", "agents/a2", "agents/b", true, 256);
+        assertTrue(next.sql().contains("item_key COLLATE \"C\" > ?"));
+        assertTrue(next.sql().contains("item_key COLLATE \"C\" < ?"));
+        assertEquals(4, next.params().size());
+    }
+
+    @Test
     @DisplayName("H2 and SQLite dialects emit a separate idempotent index DDL")
     void h2AndSqliteIndexDdl() {
         for (AbstractJdbcDialect d : List.of(new H2Dialect(), new SqliteDialect())) {
@@ -236,10 +256,13 @@ class DialectSqlTests {
 
     private static void assertStoreAndSessionIndexes(AbstractJdbcDialect d) {
         List<String> store = d.storeCreateTableDdls();
-        assertEquals(2, store.size());
+        assertEquals(d instanceof PostgresDialect ? 3 : 2, store.size());
         assertTrue(store.get(0).startsWith("CREATE TABLE IF NOT EXISTS"));
         assertTrue(store.get(1).startsWith("CREATE INDEX IF NOT EXISTS"));
         assertTrue(store.get(1).contains("namespace_path"));
+        if (d instanceof PostgresDialect) {
+            assertTrue(store.get(2).contains("item_key COLLATE \"C\""));
+        }
 
         List<String> session = d.sessionStateCreateTableDdls();
         assertEquals(2, session.size());

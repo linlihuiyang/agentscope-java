@@ -16,6 +16,7 @@
 package io.agentscope.extensions.jdbc.dialect.table;
 
 import io.agentscope.extensions.jdbc.dialect.BoundSql;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -122,5 +123,36 @@ public interface StoreDialect {
     /** Escape character for LIKE patterns in {@link #storeSearch}. */
     default char storeLikeEscapeChar() {
         return '!';
+    }
+
+    /** Collation applied to item_key by {@link #storeListKeys}. Empty means the column default.
+     * PostgreSQL needs the C collation so a prefix range maps to byte order and an index on
+     * {@code (namespace_path, item_key COLLATE "C")} can serve both the range and the ordering. */
+    default String storeKeyCollation() {
+        return "";
+    }
+
+    /** Key-only exact-namespace listing. Projection: (item_key). When {@code exclusiveFrom} is
+     * true the lower bound is {@code > keyFrom} (continuation page), otherwise {@code >= keyFrom}
+     * (first page). A null {@code keyTo} omits the upper bound. */
+    default BoundSql storeListKeys(
+            String namespacePath, String keyFrom, String keyTo, boolean exclusiveFrom, int limit) {
+        String collation = storeKeyCollation();
+        StringBuilder sql =
+                new StringBuilder("SELECT item_key FROM ")
+                        .append(storeTableName())
+                        .append(" WHERE namespace_path = ? AND item_key")
+                        .append(collation)
+                        .append(exclusiveFrom ? " > ?" : " >= ?");
+        var params = new ArrayList<Object>();
+        params.add(namespacePath);
+        params.add(keyFrom);
+        if (keyTo != null) {
+            sql.append(" AND item_key").append(collation).append(" < ?");
+            params.add(keyTo);
+        }
+        sql.append(" ORDER BY item_key").append(collation).append(" LIMIT ?");
+        params.add(limit);
+        return new BoundSql(sql.toString(), params);
     }
 }

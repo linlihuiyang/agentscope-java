@@ -91,6 +91,25 @@ public interface BaseStore {
     List<StoreItem> search(List<String> namespace, int limit, int offset);
 
     /**
+     * List item keys under {@code keyPrefix} in this exact namespace (descendant namespaces are
+     * excluded), ordered by the collation the backend uses for {@code item_key}. When
+     * {@code afterKey} is non-null, only keys strictly greater than it are returned. Backends
+     * without a key-only scan should leave this unsupported so callers fall back to {@link
+     * #search(List, int, int)}; the fallback cannot promise exact-namespace semantics because
+     * {@link StoreItem} does not carry the namespace of the row.
+     *
+     * @param namespace exact namespace to list
+     * @param keyPrefix key prefix; keys are returned only when they start with it
+     * @param afterKey  exclusive lower cursor, or null to start from {@code keyPrefix}
+     * @param limit     maximum number of keys to return
+     * @return up to {@code limit} keys, in backend order
+     */
+    default List<String> listKeys(
+            List<String> namespace, String keyPrefix, String afterKey, int limit) {
+        throw new UnsupportedOperationException("This store does not support key-only listing");
+    }
+
+    /**
      * Delete an item by namespace and key.
      *
      * @param namespace hierarchical namespace path

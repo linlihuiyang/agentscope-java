@@ -69,7 +69,19 @@ public class PostgresDialect extends AbstractJdbcDialect {
                         + storeTableName()
                         + "_namespace_idx ON "
                         + storeTableName()
-                        + " (namespace_path)");
+                        + " (namespace_path)",
+                // Ordered key-only scans (StoreSessionStorage.listPaths) compare in C order;
+                // the default-collation primary key cannot serve those ranges or that ORDER BY.
+                "CREATE INDEX IF NOT EXISTS "
+                        + storeTableName()
+                        + "_ns_key_c_idx ON "
+                        + storeTableName()
+                        + " (namespace_path, item_key COLLATE \"C\")");
+    }
+
+    @Override
+    public String storeKeyCollation() {
+        return " COLLATE \"C\"";
     }
 
     @Override

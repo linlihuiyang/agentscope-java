@@ -44,6 +44,24 @@ public final class StoreSessionStorage implements AtomicSessionStorage {
     public List<String> listPaths(String prefix) {
         var paths = new TreeSet<String>();
         final int pageSize = 256;
+        String after = null;
+        while (true) {
+            List<String> page;
+            try {
+                page = store.listKeys(namespace, prefix, after, pageSize);
+            } catch (UnsupportedOperationException fallback) {
+                return listPathsBySearch(prefix, paths, pageSize);
+            }
+            if (page.isEmpty()) break;
+            for (var key : page) if (key.startsWith(prefix)) paths.add(key);
+            if (page.size() < pageSize) break;
+            after = page.get(page.size() - 1);
+        }
+        return List.copyOf(paths);
+    }
+
+    /** Legacy fallback for stores without a key-only scan: full scan plus in-memory prefix filter. */
+    private List<String> listPathsBySearch(String prefix, TreeSet<String> paths, int pageSize) {
         for (int offset = 0; ; offset += pageSize) {
             var page = store.search(namespace, pageSize, offset);
             for (var item : page) if (item.key().startsWith(prefix)) paths.add(item.key());

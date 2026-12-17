@@ -26,6 +26,7 @@ import io.agentscope.core.state.State;
 import io.agentscope.extensions.jdbc.JdbcDistributedStore;
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
 import io.agentscope.extensions.jdbc.skill.JdbcAgentSkillRepository;
+import io.agentscope.extensions.jdbc.store.JdbcStore;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import io.agentscope.harness.agent.sandbox.SandboxIsolationKey;
@@ -33,6 +34,7 @@ import io.agentscope.harness.agent.sandbox.SandboxLease;
 import io.agentscope.harness.agent.sandbox.snapshot.RemoteSnapshotClient;
 import java.io.ByteArrayInputStream;
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
@@ -200,6 +202,58 @@ class PostgresIntegrationTest {
         assertEquals("b", repo.getSkill("team-b", "pg-ns-skill").getResource("docs/b.md"));
         assertEquals(1, repo.clearAllSkills("team-b"));
         assertTrue(repo.getAllSkillNames("team-b").isEmpty());
+    }
+
+    @Test
+    @DisplayName("09: listKeys is exact-namespace, keyset paged and index-served on PostgreSQL")
+    void listKeysUsesCIndex() throws Exception {
+        DataSource ds = createDataSource();
+        AbstractJdbcDialect dialect = AbstractJdbcDialect.from(ds).build();
+        var store = JdbcStore.builder(ds).dialect(dialect).build();
+        List<String> ns = List.of("runtime", "sessions", "__agentscope_session_log_v1__");
+        String a = "agents/sA/commits/";
+        String b = "agents/sB/commits/";
+        for (int i = 0; i < 600; i++) {
+            store.put(ns, String.format("%s%03d.json", a, i), Map.of("bytes", "x".repeat(64)));
+            store.put(ns, String.format("%s%03d.json", b, i), Map.of("bytes", "x".repeat(64)));
+        }
+        // Same key under a child namespace must not leak into the exact-namespace listing.
+        List<String> child = List.of("runtime", "sessions", "__agentscope_session_log_v1__", "x");
+        store.put(child, a + "999.json", Map.of("bytes", "x"));
+
+        var first = store.listKeys(ns, a, null, 256);
+        assertEquals(256, first.size());
+        assertEquals(a + "000.json", first.get(0));
+        var second = store.listKeys(ns, a, first.get(255), 256);
+        assertEquals(256, second.size());
+        assertEquals(a + "256.json", second.get(0));
+        var third = store.listKeys(ns, a, second.get(255), 256);
+        assertEquals(88, third.size());
+        assertFalse(store.listKeys(ns, a, null, 1000).contains(a + "999.json"));
+
+        // Prove the query shape is index-served and needs no sort. Disabling seqscan only
+        // forces the plan to consider the index; the index itself is created by the dialect.
+        try (Connection conn = ds.getConnection();
+                Statement stmt = conn.createStatement()) {
+            stmt.execute("SET enable_seqscan = off");
+            try (ResultSet rs =
+                    stmt.executeQuery(
+                            "EXPLAIN SELECT item_key FROM agentscope_store WHERE namespace_path ="
+                                + " 'runtime\u001fsessions\u001f__agentscope_session_log_v1__\u001f'"
+                                + " AND item_key COLLATE \"C\" >= '"
+                                    + a
+                                    + "'"
+                                    + " AND item_key COLLATE \"C\" < 'agents/sA/commits0'"
+                                    + " ORDER BY item_key COLLATE \"C\" LIMIT 256")) {
+                StringBuilder plan = new StringBuilder();
+                while (rs.next()) {
+                    plan.append(rs.getString(1)).append('\n');
+                }
+                assertTrue(
+                        plan.toString().contains("agentscope_store_ns_key_c_idx"), plan.toString());
+                assertFalse(plan.toString().contains("Sort"), plan.toString());
+            }
+        }
     }
 
     /**
