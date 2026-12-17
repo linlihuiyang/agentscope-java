@@ -15,6 +15,8 @@
  */
 package io.agentscope.harness.agent.filesystem.remote.store;
 
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -38,6 +40,23 @@ public interface BaseStore {
      * @return the store item, or {@code null} if not found
      */
     StoreItem get(List<String> namespace, String key);
+
+    /**
+     * Read several items in one round-trip when the backend can. Missing keys are absent from
+     * the result. The default falls back to per-key reads so existing stores stay compatible.
+     *
+     * @param namespace hierarchical namespace path
+     * @param keys      item keys within the namespace
+     * @return the items that exist, keyed by their key
+     */
+    default Map<String, StoreItem> getAll(List<String> namespace, Collection<String> keys) {
+        Map<String, StoreItem> result = new HashMap<>();
+        for (String key : keys) {
+            var item = get(namespace, key);
+            if (item != null) result.put(key, item);
+        }
+        return result;
+    }
 
     /**
      * Store or update an item.

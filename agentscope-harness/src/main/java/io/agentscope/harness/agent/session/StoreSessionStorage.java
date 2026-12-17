@@ -18,8 +18,11 @@ package io.agentscope.harness.agent.session;
 import io.agentscope.core.session.AtomicSessionStorage;
 import io.agentscope.core.session.SessionLogException;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
+import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
@@ -71,7 +74,21 @@ public final class StoreSessionStorage implements AtomicSessionStorage {
 
     @Override
     public Value read(String path) {
-        var item = store.get(namespace, path);
+        return toValue(store.get(namespace, path));
+    }
+
+    @Override
+    public Map<String, Value> readAll(Collection<String> paths) {
+        var items = store.getAll(namespace, paths);
+        var result = new HashMap<String, Value>(items.size());
+        for (var entry : items.entrySet()) {
+            var value = toValue(entry.getValue());
+            if (value != null) result.put(entry.getKey(), value);
+        }
+        return result;
+    }
+
+    private static Value toValue(StoreItem item) {
         if (item == null) return null;
         if (item.version() < 1)
             throw new SessionLogException("Workspace store returned an unversioned journal object");

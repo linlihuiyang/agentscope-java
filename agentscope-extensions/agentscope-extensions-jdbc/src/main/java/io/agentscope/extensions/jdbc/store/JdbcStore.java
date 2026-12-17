@@ -27,6 +27,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -47,6 +49,7 @@ import org.slf4j.LoggerFactory;
 public class JdbcStore implements BaseStore {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcStore.class);
+    private static final int BATCH_CHUNK_SIZE = 256;
 
     /** ASCII unit separator (U+001F) between namespace segments. */
     private static final String NS_SEPARATOR = "";
@@ -87,6 +90,41 @@ public class JdbcStore implements BaseStore {
             }
         } catch (SQLException e) {
             throw new IllegalStateException("JdbcStore get failed", e);
+        }
+    }
+
+    @Override
+    public Map<String, StoreItem> getAll(List<String> namespace, Collection<String> keys) {
+        if (keys.isEmpty()) return Map.of();
+        String nsPath = namespacePath(namespace);
+        var result = new HashMap<String, StoreItem>();
+        var chunk = new ArrayList<String>(BATCH_CHUNK_SIZE);
+        for (String key : keys) {
+            validateKey(key);
+            chunk.add(key);
+            if (chunk.size() == BATCH_CHUNK_SIZE) {
+                readChunk(nsPath, chunk, result);
+                chunk.clear();
+            }
+        }
+        if (!chunk.isEmpty()) readChunk(nsPath, chunk, result);
+        return result;
+    }
+
+    private void readChunk(String nsPath, List<String> keys, Map<String, StoreItem> result) {
+        BoundSql boundSql = dialect.storeSelectAll(nsPath, keys);
+        try (Connection c = dataSource.getConnection();
+                PreparedStatement ps = c.prepareStatement(boundSql.sql())) {
+            bindParams(ps, boundSql.params());
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String key = rs.getString(1);
+                    result.put(
+                            key, new StoreItem(key, deserialize(rs.getString(2)), rs.getLong(3)));
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("JdbcStore getAll failed", e);
         }
     }
 

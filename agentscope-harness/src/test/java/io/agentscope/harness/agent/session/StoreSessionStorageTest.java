@@ -20,7 +20,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -89,12 +93,40 @@ class StoreSessionStorageTest {
                 paths);
     }
 
+    @Test
+    @DisplayName("readAll delegates to BaseStore.getAll so a journal replay is one batch")
+    void readAllUsesBatchGet() {
+        var store = new FakeStore();
+        addBytes(store, COMMITS + "001.json");
+        addBytes(store, COMMITS + "002.json");
+        var paths = List.of(COMMITS + "001.json", COMMITS + "002.json", COMMITS + "999.json");
+
+        var values = new StoreSessionStorage(store, List.of("tenant")).readAll(paths);
+
+        assertEquals(2, values.size());
+        assertEquals(1, store.batchCalls);
+        assertEquals(1L, values.get(COMMITS + "001.json").version());
+    }
+
+    private static void addBytes(FakeStore store, String key) {
+        store.items.put(
+                key,
+                new StoreItem(
+                        key,
+                        Map.of(
+                                "bytes",
+                                Base64.getEncoder()
+                                        .encodeToString("x".getBytes(StandardCharsets.UTF_8))),
+                        1));
+    }
+
     private static void addKey(FakeStore store, String key) {
         store.items.put(key, new StoreItem(key, Map.of(), 1));
     }
 
     /** Minimal BaseStore that records cursors and implements the listKeys contract in memory. */
     private static final class FakeStore implements BaseStore {
+        int batchCalls;
         final NavigableMap<String, StoreItem> items = new TreeMap<>();
         final List<String> cursors = new ArrayList<>();
         boolean supportsKeys = true;
@@ -108,6 +140,17 @@ class StoreSessionStorageTest {
         @Override
         public StoreItem get(List<String> namespace, String key) {
             return items.get(key);
+        }
+
+        @Override
+        public Map<String, StoreItem> getAll(List<String> namespace, Collection<String> keys) {
+            batchCalls++;
+            var result = new HashMap<String, StoreItem>();
+            for (String key : keys) {
+                var item = items.get(key);
+                if (item != null) result.put(key, item);
+            }
+            return result;
         }
 
         @Override

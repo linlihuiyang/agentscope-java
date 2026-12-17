@@ -98,6 +98,24 @@ public interface StoreDialect {
                 key);
     }
 
+    /** Bulk SELECT of several items in one statement; projection is (item_key, value_json, version).
+     * The caller chunks keys to respect backend parameter limits. */
+    default BoundSql storeSelectAll(String namespacePath, List<String> keys) {
+        StringBuilder sql =
+                new StringBuilder("SELECT item_key, value_json, version FROM ")
+                        .append(storeTableName())
+                        .append(" WHERE namespace_path = ? AND item_key IN (");
+        var params = new ArrayList<Object>();
+        params.add(namespacePath);
+        for (int i = 0; i < keys.size(); i++) {
+            if (i > 0) sql.append(", ");
+            sql.append('?');
+            params.add(keys.get(i));
+        }
+        sql.append(')');
+        return new BoundSql(sql.toString(), params);
+    }
+
     /** Single-item DELETE. */
     default BoundSql storeDelete(String namespacePath, String key) {
         return new BoundSql(

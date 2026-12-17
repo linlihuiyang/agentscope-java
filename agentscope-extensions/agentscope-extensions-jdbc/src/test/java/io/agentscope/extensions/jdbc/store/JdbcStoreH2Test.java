@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.extensions.jdbc.H2TestSupport;
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import javax.sql.DataSource;
@@ -63,6 +64,46 @@ class JdbcStoreH2Test {
         assertEquals("value", result.value().get("key"));
         assertEquals(42, result.value().get("count"));
         assertEquals(1L, result.version());
+    }
+
+    @Test
+    @DisplayName("getAll returns existing items and omits missing keys")
+    void getAllReturnsExistingItemsOnly() {
+        List<String> ns = List.of("agents", "batch");
+        store.put(ns, "a", Map.of("v", 1));
+        store.put(ns, "b", Map.of("v", 2));
+        store.put(ns, "c", Map.of("v", 3));
+
+        var items = store.getAll(ns, List.of("a", "b", "missing", "c"));
+
+        assertEquals(3, items.size());
+        assertEquals(1, items.get("a").value().get("v"));
+        assertEquals(3, items.get("c").value().get("v"));
+        assertEquals(1L, items.get("c").version());
+    }
+
+    @Test
+    @DisplayName("getAll returns empty for empty input")
+    void getAllReturnsEmptyForEmptyInput() {
+        assertTrue(store.getAll(List.of("ns"), List.of()).isEmpty());
+    }
+
+    @Test
+    @DisplayName("getAll spans multiple 256-key chunks")
+    void getAllSpansChunks() {
+        List<String> ns = List.of("agents", "chunks");
+        var keys = new ArrayList<String>();
+        for (int i = 0; i < 257; i++) {
+            String key = String.format("k%03d", i);
+            keys.add(key);
+            store.put(ns, key, Map.of("v", i));
+        }
+
+        var items = store.getAll(ns, keys);
+
+        assertEquals(257, items.size());
+        assertEquals(0, items.get("k000").value().get("v"));
+        assertEquals(256, items.get("k256").value().get("v"));
     }
 
     @Test
